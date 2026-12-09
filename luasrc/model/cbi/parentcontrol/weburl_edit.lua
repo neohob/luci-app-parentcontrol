@@ -53,6 +53,15 @@ e = t:option(TextValue, "apps", translate("封锁名称"),
 e.template = "parentcontrol/apps_rows"
 e.rmempty = true
 
+-- 预填（从「设备全流量排行」跳过来）：只在渲染期决定「多渲染一行」，不写配置。
+-- 参数只走 GET 查询串：表单提交是 POST，提交值里不会有 add_name/add_dom，
+-- 因此不会把用户自己的输入误判成预填。（旧实现把这两个查询参数的读取放在视图里，属层次错位。）
+local qn = luci.http.formvalue("add_name")
+local qd = luci.http.formvalue("add_dom")
+if qd and qd ~= "" then
+	e.draft = ui.draft_row(ui.apps_rows(a:get(arg[1], "apps") or ""), qn, qd)
+end
+
 -- ④ 黑 / 白名单模式（默认黑名单；白名单下额度与时段照旧生效）
 e = t:option(ListValue, "mode", translate("名单模式"),
 	translate("黑名单：只封下面列出的目标（默认）。白名单：只放行下面列出的目标，该设备的其余流量全部封锁（局域网、路由器自身、DNS 与 DHCP 始终可用）。两种模式下额度与时段都照旧生效。"))

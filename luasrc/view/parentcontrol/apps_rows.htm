@@ -7,16 +7,37 @@
 	local ui = require "luci.model.cbi.parentcontrol.ui"
 	local raw = self:cfgvalue(section) or ""
 	local rows = ui.apps_rows(raw)
+
+	-- 预填行由页面模型（weburl_edit.lua）决定并放在 self.draft 上：视图不读请求。
+	-- 只是把这一行填进窗口，**不保存**；隐藏 textarea 也带上它，所以不开 JS 点「保存并应用」也能落盘。
+	local d = self.draft
+	if d and not d.dup then
+		rows[#rows + 1] = { name = d.name, domains = d.dom, prefilled = true }
+		raw = (raw:gsub("[\r\n]+$", ""))
+		raw = (raw == "" and "" or (raw .. "\n")) .. d.name .. "|" .. d.dom
+	end
 %>
 <div class="pc-apps" id="pc-apps">
+	<% local npre = 0 for _, r in ipairs(rows) do if r.prefilled then npre = npre + 1 end end %>
+	<% if npre > 0 then %>
+	<div class="alert-message warning" style="margin:6px 0">
+		<%=translate("下面带「未保存」标记的那一行是从「设备全流量排行」带过来的，还没存进配置。核对一下域名，然后点本页底部的「保存并应用」才会生效。")%>
+	</div>
+	<% end %>
+	<% if d and d.dup then %>
+	<div class="alert-message" style="margin:6px 0">
+		<%=translate("该目标已在该条目的封锁名称里，未重复追加。")%>
+	</div>
+	<% end %>
 	<p class="cbi-value-description">
 		<%=translate("一行一个名称：左边填要封锁的名称（如 小红书 / 我的世界），右边填该名称真正生效的域名或 IP。名称只是给人看的，真正拦住流量的是右边这一列（域名会由路由器解析成 IP）。")%>
 	</p>
 	<div class="pc-apps-list" data-pc-app-list>
 		<% for _, r in ipairs(rows) do %>
-		<div class="pc-app-row" data-pc-app-row>
+		<div class="pc-app-row" data-pc-app-row<% if r.prefilled then %> style="outline:2px solid #f0ad4e;border-radius:3px;padding:2px"<% end %>>
 			<input type="text" class="pc-app-name" value="<%=pcdata(r.name)%>"
 				placeholder="<%=translate("名称，如 小红书")%>" />
+			<% if r.prefilled then %><span class="pc-badge" style="background:#f0ad4e;color:#000"><%=translate("未保存")%></span><% end %>
 			<button type="button" class="cbi-button pc-app-ai" data-pc-app-ai><%=translate("AI 解析IP")%></button>
 			<input type="text" class="pc-app-dom" value="<%=pcdata(r.domains)%>"
 				placeholder="<%=translate("域名/IP，逗号或空格分隔")%>" />

@@ -42,6 +42,17 @@ end
 --              阴性缓存与「还没查过」都输出 `-`。缺行（老 shell / 开关关闭）= 没有 PTR ⇒ 页面显示 `-`，
 --              完全向后兼容。（round74 那套「按目标查归属网络」的行与对应的惰性读取函数
 --              已在 round79 整条删除 —— 统计页不再发起任何外部查询。）
+--   flow    <mac> <主机名|-> <目标> <下行字节> <上行字节> <已在监控 0|1>
+--           —— 「启用设备的全流量排行」：只对已启用条目绑定的设备采样（sample_traffic 写
+--              `$USAGE_DIR/traffic/<YYYYMMDD>`），与黑名单无关 —— 这是**全部**外网流量，
+--              按「设备 × 目标」聚合。页面对它只读，不触发任何采样。
+--              「已在监控」= 该目标已是某个已启用 weburl 条目的封锁目标（pc_monitored_targets），
+--              UI 据此把「加入监控」按钮置灰，防止重复添加。
+--              缺行（老 shell / 还没采样）= 没有排行数据 ⇒ 整块不渲染，完全向后兼容。
+--   flowstate <on|off>
+--           —— M1d：设备内核计数器 nf_conntrack_acct 当前是否可用。首行形态（在 flow 行之前），
+--              由 traffic_tsv 无条件输出；off = 已降级（采样拿不到 bytes=，排行必然为空），
+--              UI 据此显示「流量统计未启用」而不是「还没有数据」。缺行（老 shell）= 视为 on。
 --   appname <key> <行序号> <名称>
 --           —— 一个条目里「封锁名称行」的显示名（行序号从 1 起，与 apps 行序/`pc_apps_rows`
 --              一致；名称空的行已由 shell 回退成该行域名首项）。缺行（老 shell）=「无名称维度」。
@@ -70,6 +81,10 @@ function M.parse(raw)
 		-- A50/D34：name 行的权威名单（key → { label, state }）。缺行（老 shell）时
 		-- 保持空表 —— 下游回退「条目 #N」，永不裸 key，向后兼容。
 		names = {},
+		-- 全流量排行（flow 行）：mac → target → { mac, host, target, down, up, monitored }
+		flows = {}, flow_devs = {},
+		-- M1d："off" = 内核 acct 计数器不可用（降级）；nil = on（含老 shell 无该行）
+		flow_state = nil,
 	}
 	for _, line in ipairs(util.split(raw or "", "\n")) do
 		if line ~= "" then
@@ -174,6 +189,19 @@ function M.parse(raw)
 				if f[2] and f[3] and f[3] ~= "" then
 					d.ptr[f[2]] = f[3]
 				end
+			elseif k == "flowstate" and f[2] and f[2] ~= "" then
+				-- M1d：只认 "off"（其余/缺行 = on），向后兼容老 shell
+				if f[2] == "off" then d.flow_state = "off" end
+			elseif k == "flow" and f[2] and f[2] ~= "" and f[4] and f[4] ~= "" then
+				-- <mac> <主机名|-> <目标> <下行> <上行> <已监控>
+				-- 同一 (mac,target) 只出现一次（shell 侧已聚合），这里按出现顺序追加，
+				-- 排序交给消费方（statsdata 按总字节降序）。
+				local fl = {
+					mac = f[2], host = (f[3] ~= "-" and f[3] or ""), target = f[4],
+					down = num(f[5]), up = num(f[6]), monitored = (f[7] == "1"),
+				}
+				d.flows[#d.flows + 1] = fl
+				if fl.host ~= "" then d.flow_devs[fl.mac] = fl.host end
 			end
 		end
 	end

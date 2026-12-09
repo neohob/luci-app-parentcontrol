@@ -782,6 +782,42 @@ function M.collect(raw)
 	end
 	for _, r in ipairs(d.key_rows or {}) do r.uncovered = uncbykey[r.key] or 0 end
 
+	-- ---------- 全流量排行（flow 行）----------
+	-- 口径：只含「已启用条目绑定的设备」（shell 侧 sample_traffic 已按设备过滤），
+	-- 与黑名单无关 —— 这是这些设备的全部外网流量，按「设备 × 目标」聚合。
+	do
+		local rows = {}
+		for _, f in ipairs(d.flows or {}) do
+			local tot = (f.down or 0) + (f.up or 0)
+			if tot > 0 then
+				rows[#rows + 1] = {
+					mac = f.mac, target = f.target,
+					host = (f.host ~= "" and f.host or M.device_name(f.mac)),
+					-- 目标的可读名（反向解析/服务名）：同一份 ptrmap 口径，没有就是 nil。
+					-- 仅供「加入额度统计」新建条目时当 remarks 用，不参与聚合/排序。
+					ptr = (function()
+						local p = (d.ptr or {})[f.target]
+						if p and p ~= "" and p ~= "-" then return M.service_name(p) end
+						return nil
+					end)(),
+					down = f.down, up = f.up, total = tot,
+					monitored = f.monitored,
+				}
+			end
+		end
+		table.sort(rows, function(a, b)
+			if a.total ~= b.total then return a.total > b.total end
+			if a.mac ~= b.mac then return a.mac < b.mac end
+			return a.target < b.target
+		end)
+		-- 合计必须覆盖全量（不被 TOP-100 截断），否则「排行合计」会被误当成全部流量。
+		local gtot = 0
+		for _, r in ipairs(rows) do gtot = gtot + r.total end
+		local top = {}
+		for i = 1, math.min(#rows, 100) do top[i] = rows[i] end
+		d.flows, d.flow_total, d.flow_n = top, gtot, #rows
+	end
+
 	return d
 end
 

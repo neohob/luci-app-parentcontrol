@@ -119,7 +119,7 @@
 			<td class="num muted"><% if (u.projected or 0) > 0 then %><%=u.projected%> <%=T("分")%><% else %>-<% end %></td>
 			<td><input type="button" class="btn cbi-button cbi-button-reset" style="padding:2px 8px"
 				value="<%=T("重置")%>" data-key="<%=u.kind == "pool" and ("pool:" .. u.name) or (u.key or "")%>"
-				onclick="pcResetQuota(this.getAttribute('data-key'), '<%=url("admin/control/parentcontrol/reset_quota")%>', '<%=translate("确定把这个条目今天的额度清零？此操作会记入重置记录。")%>', '<%=token%>')" /></td>
+				onclick="pcResetQuota(this.getAttribute('data-key'), '<%=url("admin/control/parentcontrol/reset_quota")%>', '<%=translate("确定把这个条目今天的额度清零？此操作会记入重置记录。")%>', pcTok)" /></td>
 		</tr>
 		<% end %>
 	</table>
@@ -131,6 +131,57 @@
 		<% if (d.today_reset or 0) > 0 then %>
 		<br/><%=T("今天含重置在内的实际用量：")%><b><%=d.today_actual%></b> <%=T("分钟")%>
 		（<%=T("其中已重置掉")%> <b><%=d.today_reset%></b> <%=T("分钟")%>，重置后重新计）<% end %>
+	</div>
+	<% end %>
+
+	<h3><%=T("设备全流量排行（今天）")%></h3>
+	<% if #(d.flows or {}) == 0 then %>
+		<!-- M1d：acct 计数器被关时排行必然为空 —— 要区分「没开」与「没上网」，
+		     否则用户会以为设备没流量。flow_state 只允许出现在下面的等值比较里。 -->
+		<% if d.flow_state == "off" then %>
+		<div class="muted"><%=T("流量统计未启用")%>：<%=T("设备内核计数器 nf_conntrack_acct 被关闭，已尝试自动恢复，恢复后一两分钟内会出现数据。")%></div>
+		<% else %>
+		<div class="muted"><%=T("还没有流量数据。这里只统计「已启用条目绑定的设备」的全部外网流量（按 conntrack 字节差值聚合），与黑名单无关；采样每分钟做一次，装好规则后再等一两分钟就会出现。")%></div>
+		<% end %>
+	<% else %>
+	<table>
+		<tr><th><%=T("设备")%></th><th><%=T("目标")%></th>
+			<th class="num"><%=T("下行")%></th><th class="num"><%=T("上行")%></th>
+			<th class="num"><%=T("合计")%></th><th><%=T("状态")%></th><th><%=T("操作")%></th></tr>
+		<% for _, f in ipairs(d.flows) do
+			local function mb(b) return string.format("%.2f MB", (b or 0) / 1048576) end
+		%>
+		<tr>
+			<td><%=pcdata(f.host or f.mac or "")%></td>
+			<td class="muted" style="white-space:normal"><%=pcdata(f.ptr or f.target or "")%>
+				<% if f.ptr then %><span class="muted" style="opacity:.6">（<%=pcdata(f.target or "")%>）</span><% end %></td>
+			<td class="num muted"><%=mb(f.down)%></td>
+			<td class="num muted"><%=mb(f.up)%></td>
+			<td class="num"><b><%=mb(f.total)%></b></td>
+			<td>
+				<% if f.monitored then %><span class="pc-badge ok"><%=T("已在监控")%></span>
+				<% else %><span class="pc-badge off"><%=T("未监控")%></span><% end %>
+			</td>
+			<td>
+				<% if f.monitored then %>
+					<span class="muted">-</span>
+				<% else %>
+					<input type="button" class="btn cbi-button cbi-button-apply" style="padding:2px 8px"
+						value="<%=T("加入额度统计")%>"
+						data-mac="<%=pcdata(f.mac or "")%>" data-target="<%=pcdata(f.target or "")%>"
+						data-name="<%=pcdata(f.ptr or f.target or "")%>"
+						data-dev="<%=pcdata(f.host or "")%>"
+						onclick="pcFlowWatch(this, '<%=url("admin/control/parentcontrol/flow_watch")%>', pcTok)" />
+				<% end %>
+			</td>
+		</tr>
+		<% end %>
+	</table>
+	<div class="muted" style="margin-top:6px">
+		<%=T("合计（全部设备×目标）：")%><b><%=string.format("%.2f MB", (d.flow_total or 0) / 1048576)%></b>
+		· <%=T("共")%> <b><%=d.flow_n or 0%></b> <%=T("条")%>
+		<% if (d.flow_n or 0) > #d.flows then %>（<%=T("表内只列流量最大的")%> <%=#d.flows%> <%=T("条")%>）<% end %>
+		<br/><%=T("口径：只采样「已启用条目绑定的设备」的全部外网流量，含绕过黑名单的部分 —— 用来发现「该管但没管」的目标。点「加入额度统计」会直接跳到这台设备那一条网址过滤条目的编辑页，并把这一条目标<b>预填</b>进「封锁名称」（标为「未保存」）——<b>不会替你保存</b>，核对后点那页底部的「保存并应用」才生效（约 15–30 秒重建规则）。这台设备还没有条目时，会先建一条只绑定它的条目（默认额度 <b>60 分钟/天</b>，平日与节假日各一份，不限时段），再进去预填。")%>
 	</div>
 	<% end %>
 
@@ -593,6 +644,37 @@
 		}, function () {
 			btn.removeAttribute('disabled');
 			pcInferMsg(out, '<%=translate("请求失败，请稍后重试")%>', false);
+		});
+	}
+
+	/* 全流量排行 → 一键加入额度统计。给这台设备**新建一条**网址过滤条目（只挂这个目标，
+	   不设额度/时段 ⇒ 只统计不封）。成功后后台重建规则（15–30 秒），按钮置灰并提示，不刷新页面。 */
+	function pcFlowWatch(btn, url, tok) {
+		var mac = btn.getAttribute('data-mac') || '';
+		var tgt = btn.getAttribute('data-target') || '';
+		var nm = btn.getAttribute('data-name') || '';
+		var dv = btn.getAttribute('data-dev') || '';
+		if (!mac || !tgt) return;
+		btn.setAttribute('disabled', 'disabled');
+		btn.value = '<%=translate("跳转中…")%>';
+		/* 服务端只做两件事：找到这台设备的条目（没有就先建一条只绑定它的空条目），
+		   然后把这一条目标作为「未保存」的预填行带到那条条目的编辑页。保存与否由用户在那边自己点。 */
+		pcPost(url, { mac: mac, target: tgt, name: nm, dev: dv, token: tok }, function (x, res) {
+			if (!res || !res.ok || !res.section) {
+				btn.removeAttribute('disabled');
+				btn.value = '<%=translate("加入额度统计")%>';
+				alert((res && res.error) || '<%=translate("加入失败")%>');
+				return;
+			}
+			/* 导航 URL 由前端拼（服务端只回 {ok,section}）：base = 编辑页路由，section = 真实段名。 */
+			var base = '<%=url("admin/control/parentcontrol/weburl_edit")%>/' + encodeURIComponent(res.section);
+			window.location.href = base
+				+ '?add_name=' + encodeURIComponent(nm || tgt)
+				+ '&add_dom=' + encodeURIComponent(tgt);
+		}, function () {
+			btn.removeAttribute('disabled');
+			btn.value = '<%=translate("加入额度统计")%>';
+			alert('<%=translate("请求失败，请稍后重试")%>');
 		});
 	}
 //]]>

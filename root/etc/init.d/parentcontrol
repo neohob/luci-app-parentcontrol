@@ -43,7 +43,7 @@ CRON_TAG_IP="#pc_ip_refresh"
 
 . "${PC_LIB:-/usr/lib/parentcontrol/common.sh}"
 
-EXTRA_COMMANDS="tick refresh_ip refresh_holiday stats_tsv reset_quota ai_http ai_stream_start ai_stream_state hosts_tsv ensure dns_watch"
+EXTRA_COMMANDS="tick refresh_ip refresh_holiday stats_tsv reset_quota ai_http ai_stream_start ai_stream_state hosts_tsv ensure dns_watch traffic traffic_tsv"
 EXTRA_HELP="
 	tick             Re-evaluate quota state and account usage (cron, every minute)
 	refresh_ip       Re-resolve domains and rebuild IP rules (cron)
@@ -55,6 +55,8 @@ EXTRA_HELP="
 	ai_stream_start  Start a background SSE request: <key> <url> <infile> <ssefile> <idle> <max>
 	ai_stream_state  Print 'state TAB rc TAB elapsed TAB bytes TAB chunks' for <key>
 	hosts_tsv        Print LAN hosts as 'host <mac> <ip> <name> <online>' (binding health / diagnostics)
+	traffic          Run one all-traffic sample now (conntrack delta; tick does this every minute)
+	traffic_tsv      Print today's per-device x per-target traffic as TSV, heaviest first
 	ensure           Lightweight repair: rebuild quota blocks + offload state only (hotplug iface events)
 	dns_watch        Start the passive-DNS collector (tick restarts it when it dies; no-op without tcpdump)"
 
@@ -73,6 +75,7 @@ clean_log() {
 # PC_RENDER 指向文件时只把“本次会下发什么”记进文件、不碰内核 —— 供
 # build_quota_blocks 判断规则集有没有变（见那里的说明）。
 ipt_do() {
+	pc_fam_ok "$1" || return 0
 	if [ -n "$PC_RENDER" ]; then
 		case "$1" in
 		"$ipt6") printf 'v6|%s\n' "$*" >> "$PC_RENDER" ;;
@@ -1004,6 +1007,9 @@ spec_rule_counts() { # $1=spec文本 $2=要数的 tag（TAGQ 或 TAGD）
 }
 
 live_rule_count() { # $1=ipcmd $2=链名 → 链内规则条数
+	# NBL-1（D2 同源）：族不可用时该族链内规则数**必然**为 0，不必为此 fork 一次
+	# 注定 rc=3 的 -S（build_quota_blocks 的 _lcnt 闸门每 tick 都要算两族）。
+	pc_fam_ok "$1" || { echo 0; return 0; }
 	$1 -t mangle -S "$2" 2>/dev/null | grep -c '^-A'
 }
 
@@ -1213,7 +1219,7 @@ diag_hooks_present() {
 	_spec=${1:-$(cat "$STATE_DIR/diagspec" 2>/dev/null)}
 	_fam=v4
 	for _ip in "$ipt" "$ipt6"; do
-		if [ -n "$_ip" ]; then
+		if [ -n "$_ip" ] && pc_fam_ok "$_ip"; then
 			# 期望（按族）：TAGD 跳转条数 + 该族每个 PCAD_<key> 应接的规则条数
 			_exp=$(printf '%s\n' "$_spec" | awk -F'|' -v f="$_fam" -v t="$TAGD" '
 				$1 == f {
@@ -1581,6 +1587,224 @@ sample_counters() {
 		rm -f "$_bf"
 	done
 }
+
+# ============================================================================
+# 全流量采样（T1）
+# ============================================================================
+# 为什么另起一套，不复用 PARENTCONTROL_ACCT：那套规则的计数口径是「黑名单条目自身
+# 命中多少」（dump_acct 只 dump TAGA，acct_bytes 只按 PCA_<key> 求和），没有 per-MAC
+# 兜底规则 ⇒ 天生算不出「设备总共用了多少」，更列不出「没在黑名单但用得多」的目标。
+# 口径参照 netmonitor 的 conntrack.lua（M.deltas / M.MISS_GRACE）：差分取字节增量，
+# 新出现的连接只在「非首轮」时计入绝对值，掉出一次读的连接保留基线 grace 轮，避免
+# 重现时把整条生命周期当成本轮增量。范围限定为「已启用条目的 clients 并集」。
+# 成本：/proc/net/nf_conntrack 全表 1659 条约 0 ms（真机实测），60 s 一次可忽略。
+
+# 被监控设备的 MAC 集合（小写，`|` 分隔带前后缀）。
+# 口径 = 已启用条目（time/protocol/weburl）的 clients 并集，即用户说的「激活的要监控的设备」。
+pc_monitored_macs() {
+	local _m _i _c _out
+	_out=""
+	for _m in $PC_MODULES; do
+		for _i in $(pc_ids_on "$_m"); do
+			_c=$(pc_uget "@${_m}[${_i}].clients")
+			[ -n "$_c" ] && _out="$_out|$_c"
+		done
+	done
+	printf '%s' "$_out" | tr '|' '\n' | tr -d ' ' | awk 'NF{print tolower($0)}' | sort -u | tr '\n' '|'
+}
+
+# 已监控目标集合（小写域名/IP）。apps 形如 `名称|域名1,域名2`，先砍掉名称段再按 , 与空白切。
+pc_monitored_targets() {
+	local _m _i _apps
+	for _m in $PC_MODULES; do
+		for _i in $(pc_ids_on "$_m"); do
+			_apps=$(pc_uget "@${_m}[${_i}].apps")
+			[ -n "$_apps" ] && printf '%s\n' "$_apps"
+		done
+	done | sed 's/^[^|]*|//' | tr ', ' '\n\n' | awk 'NF{print tolower($0)}' | sort -u
+}
+
+traffic_dir() { echo "$USAGE_DIR/traffic"; }
+traffic_file() { echo "$(traffic_dir)/$(date +%Y%m%d)"; }
+
+# 内核 acct 开关自愈（M1）。为什么：/proc/net/nf_conntrack 的 bytes= 只在
+# nf_conntrack_acct=1 时才有；被改回 0（重启没生效 / 别的脚本改回）后采样拿不到字节差，
+# 排行恒 0 且**页面无任何提示**。这里「读真相 → 必要时修一次 → 修不好留标记」。
+# 幂等且稳态零 fork 零写（读到 1 直接 return 0）；返回非 0 只表示「已降级」，
+# **调用方绝不许因此早退** —— 配额/规则/清理一条都不能少。
+# 单次修复失败不吵：标记文件 $STATE_DIR/acct.off 存在且未过期就不再 elog（限频 PC_ACCT_WARN_MIN）。
+acct_ensure() {
+	local _v _off
+	_off="$STATE_DIR/acct.off"
+	_v=$(cat "$PC_ACCT_PROC" 2>/dev/null)
+	if [ "$_v" = 1 ]; then
+		[ -f "$_off" ] && rm -f "$_off"
+		return 0
+	fi
+	mkdir -p "$STATE_DIR"
+	# 下面这行是 init.d 里唯一一处改写 acct 开关的地方（字节面量白名单已 ALLOW）。
+	sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1
+	_v=$(cat "$PC_ACCT_PROC" 2>/dev/null)
+	if [ "$_v" = 1 ]; then
+		elog "nf_conntrack_acct was off, re-enabled"
+		rm -f "$_off"
+		return 0
+	fi
+	# 仍非 1 ⇒ 内核不支持 / 无权限。留标记给页面侧（flowstate off），并限频告警。
+	if [ ! -f "$_off" ] || [ -n "$(find "$_off" -mmin +"$PC_ACCT_WARN_MIN" 2>/dev/null)" ]; then
+		elog "nf_conntrack_acct unavailable (traffic ranking disabled)"
+	fi
+	echo "$(date '+%Y-%m-%d %H:%M:%S') acct unavailable" > "$_off"
+	return 1
+}
+
+# 一次采样：conntrack 差分 → 归到（MAC, 目标）→ 累加进当日聚合文件（原子替换）。
+# 状态：$STATE_DIR/flows（key/上行/下行/miss），聚合：$USAGE_DIR/traffic/<date>（mac/目标/下行/上行）。
+sample_traffic() {
+	local _mon _sf _af _prime
+	# 先自愈 acct 开关；返回非 0（已降级）也继续采 —— 不许早退。
+	acct_ensure
+	_mon=$(pc_monitored_macs)
+	# 没有任何启用条目/设备 ⇒ 不采样（省掉一次全表解析），顺手清掉过期基线。
+	[ -n "$_mon" ] || { rm -f "$STATE_DIR/flows"; return 0; }
+	mkdir -p "$(traffic_dir)" "$STATE_DIR"
+	_sf="$STATE_DIR/flows"
+	_af=$(traffic_file)
+	_prime=0
+	if [ ! -s "$_sf" ]; then
+		_prime=1
+	elif [ -n "$(find "$_sf" -mmin +"$PC_TRAFFIC_STALE_MIN" 2>/dev/null)" ]; then
+		# 采样中断 > 阈值（默认 10 分钟；停用/重启/断电）：旧基线已过期，重建基线而不计数，
+		# 否则「首见即计绝对值」会把中断期间累积的整条生命周期一次性灌进这一分钟。
+		_prime=1
+	fi
+	hosts_tsv > "$STATE_DIR/hosts.traffic.$$" 2>/dev/null
+	awk -v sf="$_sf" -v sft="$_sf.tmp.$$" -v af="$_af" -v aft="$_af.tmp.$$" \
+		-v mon="$_mon" -v prime="$_prime" -v grace=120 \
+		-v hosts="$STATE_DIR/hosts.traffic.$$" -v dns="$USAGE_DIR/dnsmap" '
+	BEGIN {
+		nm = split(mon, m, "|")
+		for (i = 1; i <= nm; i++) if (m[i] != "") MON[tolower(m[i])] = 1
+		while ((getline l < hosts) > 0) {
+			split(l, a, " ")
+			if (a[2] != "" && a[3] != "" && a[3] != "-") IPMAC[a[3]] = tolower(a[2])
+		}
+		close(hosts)
+		while ((getline l < dns) > 0) {
+			split(l, a, "\t")
+			if (a[1] != "" && a[2] != "" && a[2] != "A-" && a[2] != "AAAA" && !(a[1] in DN)) DN[a[1]] = a[2]
+		}
+		close(dns)
+		while ((getline l < af) > 0) {
+			split(l, a, "\t")
+			if (a[1] != "" && a[2] != "") { AD[a[1] "\t" a[2]] = a[3] + 0; AU[a[1] "\t" a[2]] = a[4] + 0 }
+		}
+		close(af)
+		if (!prime) {
+			while ((getline l < sf) > 0) {
+				split(l, a, "\t")
+				if (a[1] != "") { PO[a[1]] = a[2] + 0; PR[a[1]] = a[3] + 0; PM[a[1]] = a[4] + 0 }
+			}
+			close(sf)
+		}
+	}
+	{
+		dir = 0; os_ = ""; od = ""; osp = ""; odp = ""; ob = -1; rb = -1; z = "0"; rs = ""
+		n = split($0, tk, " ")
+		for (i = 1; i <= n; i++) {
+			t = tk[i]; p = index(t, "=")
+			if (p > 0) {
+				k = substr(t, 1, p - 1); v = substr(t, p + 1)
+				if (k == "src") { dir++; if (dir == 1) os_ = v; else rs = v }
+				# m5：反向的 dst/sport/dport 不再取值 —— 排行只按「客户端侧 + 目标」归账，
+				# 反向字节数只需 bytes（下面 rb），记下反向地址/端口是死变量（曾留着 rd/rsp/rdp）。
+				# 注意：awk 注释必须是 `#`，不是 shell 的 `--` —— `--` 在 awk 里是自减运算符，
+				# 写成 `-- xxx` 会让整段 awk 解析失败（sample_traffic 静默零产出，W344.6 就此抓出）。
+				else if (k == "dst") { if (dir == 1) od = v }
+				else if (k == "sport") { if (dir == 1) osp = v }
+				else if (k == "dport") { if (dir == 1) odp = v }
+				else if (k == "bytes") { if (dir == 1) ob = v + 0; else rb = v + 0 }
+				else if (k == "zone") { z = v }
+			}
+		}
+		# 双向计数器都在才算（[UNREPLIED] 只有单向，归属不可靠）
+		if (os_ == "" || rs == "" || ob < 0 || rb < 0) next
+		key = tk[3] "|" os_ "|" od "|" osp "|" odp "|" z
+		SEEN[key] = 1
+		do_ = 0; dr = 0
+		if (key in PO) {
+			if (ob >= PO[key] && rb >= PR[key]) { do_ = ob - PO[key]; dr = rb - PR[key] }
+		} else if (!prime) {
+			do_ = ob; dr = rb
+		}
+		PO[key] = ob; PR[key] = rb; PM[key] = 0
+		if (prime || (do_ + dr) <= 0) next
+		# 客户端侧必须是「本机设备且在被监控集合里」，对端必须不是本机设备（排除内网互访）
+		if ((os_ in IPMAC) && (tolower(IPMAC[os_]) in MON) && !(od in IPMAC)) {
+			kk = tolower(IPMAC[os_]) "\t" ((od in DN) ? DN[od] : od)
+			AD[kk] += rb; AU[kk] += ob
+		} else if ((rs in IPMAC) && (tolower(IPMAC[rs]) in MON) && !(os_ in IPMAC)) {
+			kk = tolower(IPMAC[rs]) "\t" ((os_ in DN) ? DN[os_] : os_)
+			AD[kk] += ob; AU[kk] += rb
+		}
+	}
+	END {
+		for (k in PO) if (!(k in SEEN)) {
+			m = PM[k] + 1
+			if (m <= grace) printf "%s\t%d\t%d\t%d\n", k, PO[k], PR[k], m > sft
+		}
+		for (k in SEEN) printf "%s\t%d\t%d\t0\n", k, PO[k], PR[k] > sft
+		close(sft)
+		for (k in AD) printf "%s\t%d\t%d\n", k, AD[k], AU[k] > aft
+		close(aft)
+	}' "$PC_CONNTRACK_PROC" 2>/dev/null
+	rm -f "$STATE_DIR/hosts.traffic.$$"
+	[ -f "$_sf.tmp.$$" ] && mv -f "$_sf.tmp.$$" "$_sf"
+	[ -f "$_af.tmp.$$" ] && mv -f "$_af.tmp.$$" "$_af"
+	return 0
+}
+
+# 今日聚合，按总字节降序：mac / 主机名 / 目标 / 下行 / 上行 / 是否已在监控(0|1)
+# 首行固定为 flowstate<TAB>on|off（M1d）：acct 降级标记存在 ⇒ off。
+# 选「总是输出 on」而不是「省略 on」：页面侧无需区分 nil 与 on，且 B11 能直接 grep 反差。
+traffic_tsv() {
+	local _af _hf _mt
+	if [ -f "$STATE_DIR/acct.off" ]; then
+		printf 'flowstate\toff\n'
+	else
+		printf 'flowstate\ton\n'
+	fi
+	_af=$(traffic_file)
+	[ -f "$_af" ] || return 0
+	mkdir -p "$STATE_DIR"
+	_hf="$STATE_DIR/hosts.traffic.$$"
+	_mt="$STATE_DIR/montarget.$$"
+	hosts_tsv > "$_hf" 2>/dev/null
+	pc_monitored_targets > "$_mt" 2>/dev/null
+	awk -v hf="$_hf" -v mt="$_mt" '
+	BEGIN {
+		while ((getline l < hf) > 0) { split(l, a, " "); if (a[2] != "") HN[tolower(a[2])] = (a[4] != "" && a[4] != "-") ? a[4] : "-" }
+		close(hf)
+		while ((getline l < mt) > 0) { if (l != "") MT[tolower(l)] = 1 }
+		close(mt)
+	}
+	{
+		split($0, a, "\t")
+		if (a[1] == "" || a[2] == "") next
+		tot[a[1]] += a[3] + a[4]
+		rows[a[1] "\t" a[2]] = a[3] "\t" a[4]
+	}
+	END {
+		for (r in rows) {
+			split(r, b, "\t")
+			printf "%d\t%s\t%s\t%s\t%s\t%d\n", tot[b[1]], b[1], (b[1] in HN) ? HN[b[1]] : "-", b[2], rows[r], (tolower(b[2]) in MT) ? 1 : 0
+		}
+	}' "$_af" | sort -rn | cut -f2-
+	rm -f "$_hf" "$_mt"
+}
+
+# 独立入口（tick 之外手动/调试用）：自带 uci 快照与 tick 锁。
+traffic() { pc_uci_snap_begin; with_tick_lock sample_traffic; pc_uci_snap_drop; }
 
 # ============================================================================
 # 生命周期
@@ -2917,6 +3141,13 @@ stats_tsv_inner() {
 			rm -f "$_hs"
 		fi
 		[ -n "$_dump" ] && rm -f "$_dump"
+		# 全流量排行（「启用设备的全部流量」采样，见 sample_traffic）：
+		#   flow <mac> <主机名|-> <目标> <下行字节> <上行字节> <已在监控 0|1>
+		# 直接复用 traffic_tsv 的成品行（它已经做了主机名映射与「已监控」判定）——
+		# 两边各算一遍就会出现口径分叉；聚合文件本身只有 <mac> <target> <down> <up>，没有主机名。
+		# 零数据时 traffic_tsv 不输出任何行 → 页面整块不渲染（向后兼容）。
+		# traffic_tsv 首行是 flowstate（M1d），原样透传成 flowstate 行，其余仍加 flow 前缀。
+		traffic_tsv 2>/dev/null | awk -v t="$TAB" 'index($0, "flowstate" t) == 1 {print; next} {print "flow" t $0}'
 	fi
 	return 0
 }
@@ -2964,13 +3195,51 @@ pc_residual_on_device() {
 	return 1
 }
 
+# NBL-1：协议族可用性 ≠ 二进制是否存在。
+# 无 v6 netfilter 的固件上 ip6tables -t mangle -S 返回 3（Table does not exist），
+# 但 ip6tables-legacy 仍能在 PATH 里被 command -v 找到。只按「二进制存在」判族可用，
+# 会让 pc_hooks_present 对 v6 恒判缺跳转 ⇒ tick 每分钟早退 ⇒ sample_traffic 永不执行
+# ⇒ 全流量排行恒空，且每分钟整体重建（重建窗口内时段封/额度封失效）。
+# 懒算并记忆：test/init_test.sh 在 source 之后才重绑 ipt=/ipt6=，不能在加载期探测。
+#
+# M2（r4.1，fail-open）：只把「内核确实没有该族表」判为不可用。
+# 不能用 `cmd && ok=1 || ok=0` —— 那只区分成功/失败，不区分失败原因，于是 xtables 锁被占
+# （rc=4）也会被判「族不可用」。后果链：pc_hooks_present 跳过该族（_n 由另一族凑够）⇒
+# 判 hooks 齐备 ⇒ build_quota_blocks 的 ensure_chain / -F 未被闸住（照清）⇒ 随后 ipt_do
+# 全 return 0 ⇒ 该族封锁规则被清空且不装回、quotaspec 写成不含该族的 spec、全程无 elog
+# ⇒ 静默停封，且下一 tick 判定一致 ⇒ 可能永久。安装面必须 fail-open：宁可多 fork 一次让
+# 真实调用去失败，也不要因为一次探测抖动就把整族封锁静默清空。
+pc_fam_probe() { # $1=ipcmd；echo 1=可用 0=不可用
+	# 只有「内核确实没有这张表」才判不可用：legacy iptables 对此返回 3。
+	# 不按 stderr 文案判：`can't initialize` 是通用失败前缀而不是原因，非 root 时是
+	# `can't initialize iptables table 'mangle': Permission denied`，命中它就会静默退回 fail-closed。
+	# 其余任何失败（rc=4 xtables 锁被占、权限不足、未知错误）一律 fail-open 判可用。
+	"$1" -t mangle -S >/dev/null 2>&1
+	[ $? -eq 3 ] && echo 0 || echo 1
+}
+
+pc_fam_ok() { # $1=ipcmd；0=该族 mangle 表可用
+	[ -n "$1" ] || return 1
+	if [ "$1" = "$ipt6" ]; then
+		[ -n "${PC_FAM6_OK:-}" ] || PC_FAM6_OK=$(pc_fam_probe "$1")
+		[ "$PC_FAM6_OK" = 1 ]
+	else
+		[ -n "${PC_FAM4_OK:-}" ] || PC_FAM4_OK=$(pc_fam_probe "$1")
+		[ "$PC_FAM4_OK" = 1 ]
+	fi
+}
+
 # D28：三条跳转（QUOTA/ACCT/DIAG）在 PREROUTING/mangle 是否齐备（v4 与 v6 都要）。
 # A52/D35 语义收紧：不止判存在，还判「每族每 tag **恰好一条**」+「-S 输出顺序 Q→A→D」。
 # 任一不满足 → 返回非 0（调用方 build_all 会先 pc_unhook_all 拆干净再整套重建）。
 pc_hooks_present() {
 	local _ip _snap _ta _q _a _d
+	local _n
+	_n=0
 	for _ip in "$ipt" "$ipt6"; do
 		[ -n "$_ip" ] || continue
+		pc_fam_ok "$_ip" || continue
+		_n=$((_n + 1))
 		_snap=$($_ip -t mangle -S 2>/dev/null)
 		for _ta in "$TAGQ" "$TAGA" "$TAGD"; do
 			[ "$(printf '%s\n' "$_snap" | grep -cE "^-A PREROUTING .*-j $_ta( |$)")" = "1" ] || return 1
@@ -2982,6 +3251,7 @@ pc_hooks_present() {
 		[ -n "$_q" ] && [ -n "$_a" ] && [ -n "$_d" ] || return 1
 		[ "$_q" -lt "$_a" ] 2>/dev/null && [ "$_a" -lt "$_d" ] 2>/dev/null || return 1
 	done
+	[ "$_n" -gt 0 ] || return 1
 	return 0
 }
 
@@ -3075,6 +3345,7 @@ tick_body() {
 		build_all
 	else
 		sample_counters
+		sample_traffic
 		build_quota_blocks
 		build_diag_blocks
 		# A24：ensure 被锁跳过时留下的待办 —— 由本 tick 兑现（≤60 s）。稳态成本 = 一次 [ -f ]。
@@ -3152,6 +3423,10 @@ start() {
 	touch "$LOCK"
 	trap 'rm -f "$LOCK"' EXIT INT TERM
 	mkdir -p "$STATE_DIR" "$USAGE_DIR"
+	# T1：/proc/net/nf_conntrack 的 bytes= 只在 nf_conntrack_acct=1 时才有，全流量采样依赖它。
+	# 自愈 / 限频 / 降级标记全收在下面这一个函数里（见其定义）；这里不再裸调内核开关。
+	# 它可能返回非 0（内核不支持）—— 降级只影响流量排行，不许因此中断 start。
+	acct_ensure
 	refresh_holiday novet
 	refresh_ips
 	build_all

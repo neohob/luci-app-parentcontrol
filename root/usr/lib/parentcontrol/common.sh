@@ -16,6 +16,16 @@ BACKUP_DIR=${BACKUP_DIR:-/etc/parentcontrol/backup}
 # 若 tick 或另一个 start 在 120 s 就判陈旧并抢占，正是 design §11.26.1 L-2 描述的「并发写
 # netfilter」。代价：start 死锁（被 OOM/拔电/杀）后的自恢复从 ~120 s 变为 ~180 s，可接受。
 PC_LOCK_STALE_MIN=${PC_LOCK_STALE_MIN:-2}
+# 流量采样基线过期窗口（分钟）。> 该分钟数视为采集中断（停用 / 重启 / 断电），
+# 重建基线且不把中断期的字节差计入排行。start() 与 sample_traffic() 共用，唯一来源。
+PC_TRAFFIC_STALE_MIN=${PC_TRAFFIC_STALE_MIN:-10}
+# nf_conntrack_acct 内核开关（"1" 才有 bytes= 字段）。这是内核侧真相读点，测试可重定向。
+PC_ACCT_PROC=${PC_ACCT_PROC:-/proc/sys/net/netfilter/nf_conntrack_acct}
+# 「acct 不可用」告警限频窗口（分钟），供给 find -mmin +"$PC_ACCT_WARN_MIN"；禁止裸数字。
+PC_ACCT_WARN_MIN=${PC_ACCT_WARN_MIN:-1440}
+# conntrack 表读点：**测试缝**。产品路径恒为 /proc/net/nf_conntrack（见 W344.6 的注释）。
+# 唯一使用者是 sample_traffic() 的 awk 输入重定向；别在别处再拼这个路径。
+PC_CONNTRACK_PROC=${PC_CONNTRACK_PROC:-/proc/net/nf_conntrack}
 
 # ---------- 基础 ----------
 # ============================================================================

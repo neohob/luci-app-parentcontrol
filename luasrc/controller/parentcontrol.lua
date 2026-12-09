@@ -23,6 +23,9 @@ function index()
 	-- round75：未归类目标的 AI 推测 / 一键归入条目（都只接受 POST + CSRF）
 	entry({"admin", "control", "parentcontrol","unclassified_infer"}, call("unclassified_infer")).leaf = true
 	entry({"admin", "control", "parentcontrol","unclassified_apply"}, call("unclassified_apply")).leaf = true
+	-- 全流量排行：「一键加入监控」——把该目标追加到指定（已启用）weburl 条目的封锁行
+	-- 也仅 POST + CSRF（同 unclassified_apply 范式）
+	entry({"admin", "control", "parentcontrol","flow_watch"}, call("flow_watch")).leaf = true
 	-- R77-F（round77b）：流式推测是后台任务，前端轮询这个**只读** GET 端点拿进度/结果。
 	-- 不用 POST：它不改任何状态（不写 uci、不重建、不外发请求），只是读文件。
 	entry({"admin", "control", "parentcontrol","unclassified_infer_status"}, call("unclassified_infer_status")).leaf = true
@@ -186,4 +189,39 @@ function unclassified_apply()
 		end,
 	})
 	luci.http.write_json(res)
+end
+
+-- 全流量排行 → 「加入额度统计」的落点。
+-- 用户口径（m06501）：点了就直接到**这台设备所属的那条条目**的编辑页，把这一条目标**预填**进
+-- 「封锁名称」行表里 —— 只是填好窗口，**不替用户保存**；用户自己点「保存并应用」才落地。
+-- 这台设备还没有条目时：**先建一条只绑定它的空条目**（enable/clients/remarks + 60 分钟默认额度，
+-- 不含封锁名称），再进那条条目预填。
+-- 参数：mac（必填）、target（必填）、dev（设备名，可选，用于新建条目的 remarks）。
+-- 返回 { ok, section=<真实段名> }：导航 URL 由前端用 url() + encodeURIComponent 拼，
+-- 服务端不拼 URL、也不做 URL 转义（只此一份前端实现）。
+
+function flow_watch()
+	if not require("luci.dispatcher").test_post_security() then return end
+	luci.http.prepare_content("application/json")
+
+	local mac = (luci.http.formvalue("mac") or ""):lower():gsub("%s", "")
+	local target = (luci.http.formvalue("target") or ""):gsub("[%s\"']", "")
+	local dev = (luci.http.formvalue("dev") or ""):gsub("[%s\"']", "")
+	if not mac:match("^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$") then
+		luci.http.write_json({ ok = false, error = translate("设备 MAC 不合法") })
+		return
+	end
+	if target == "" or #target > 200 then
+		luci.http.write_json({ ok = false, error = translate("目标不合法") })
+		return
+	end
+
+	local ui = require "luci.model.cbi.parentcontrol.ui"
+	local res = ui.resolve_entry(mac, dev)
+	if not res.ok then
+		luci.http.write_json({ ok = false, error = res.error or translate("操作失败") })
+		return
+	end
+
+	luci.http.write_json({ ok = true, section = res.section })
 end

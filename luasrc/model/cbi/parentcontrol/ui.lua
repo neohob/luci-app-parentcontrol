@@ -68,6 +68,25 @@ function M.apps_rows(text)
 end
 -- [/M.apps_rows]
 
+-- 预填行判定（纯函数）：把 name/dom 规整后返回 { name, dom, dup }。
+-- dup=true 表示该域名已在该条目的任一行的域名列里（按 [^,%s]+ 切 token，大小写不敏感）。
+function M.draft_row(rows, name, dom)
+	dom = trim(tostring(dom or "")):gsub("[\"%']", ""):gsub("%s", "")
+	if dom == "" then return nil end
+	name = trim(tostring(name or "")):gsub("[%c|]", "")
+	if name == "" then name = dom end
+	if #name > 64 then name = name:sub(1, 64) end
+	local want = dom:lower()
+	local dup = false
+	for _, r in ipairs(rows or {}) do
+		for tok in tostring(r.domains or ""):gmatch("[^,%s]+") do
+			if tok:lower() == want then dup = true end
+		end
+	end
+	return { name = name, dom = dom, dup = dup }
+end
+-- [/M.draft_row]
+
 -- 行的显示名（A30：名称空时用域名列表首项兜底）。四处只保证「有效性判据」一致
 -- （名称与域名都空才丢弃）；首项切分在中英标点/竖线上可能不同，且只影响展示名，
 -- 不影响封锁目标集与解析。
@@ -133,6 +152,73 @@ function M.bound_macs(map, section)
 	return out
 end
 -- [/M.bound_macs]
+
+-- 条目名称（remarks）判据：与 ai.valid_name 同口径（非空、≤64、不含 `|` 与控制字符）。
+-- ui.lua 是 require 的子模块，拿不到 ai 的 valid_name，故此处留一份最小判据。
+local function remark_ok(s)
+	if type(s) ~= "string" then return false end
+	local v = trim(s)
+	if v == "" or #v > 64 then return false end
+	if v:find("|", 1, true) or v:find("%c") then return false end
+	return true
+end
+
+-- 设备 → 它所属的 weburl 条目（「加入额度统计」的落点）。
+-- 优先级（写死）：已启用且绑定该 MAC → 绑定该 MAC 的任意条目 → 都没有则新建一条只绑定它的。
+-- clients 按 [^|%s]+ 切 token、大小写不敏感、**精确**比较（不做前缀匹配）。
+-- 新建字段（写死，勿加）：enable=1、clients="<mac>|"、remarks=<设备名>、sd_quota=hd_quota=60；
+-- 不写 *_qstart/*_qend/*_unlimited/*_pool —— 缺时段键即全天，缺 _unlimited 且有 _quota 即限额。
+-- 返回 { ok=bool, section=<真实段名>|nil, created=bool, error=<文案>|nil }。
+function M.resolve_entry(mac, devname)
+	mac = trim(tostring(mac or "")):lower()
+	devname = trim(tostring(devname or ""))
+	if not mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then
+		return { ok = false, error = "设备 MAC 不合法" }
+	end
+
+	local ok, c = pcall(require, "luci.model.uci")
+	if not ok then return { ok = false, error = "无法访问配置" } end
+	local uci = c.cursor()
+
+	local first, enabled = nil, nil
+	uci:foreach("parentcontrol", "weburl", function(s)
+		local hit = false
+		for tok in tostring(s.clients or ""):gmatch("[^|%s]+") do
+			if tok:lower() == mac then hit = true end
+		end
+		if not hit then return end
+		local n = trim(s[".name"] or "")
+		if n == "" then return end
+		if first == nil then first = n end
+		if enabled == nil and tostring(s.enable or "") == "1" then enabled = n end
+	end)
+
+	local sec = enabled or first
+	if sec then
+		return { ok = true, section = sec, created = false }
+	end
+
+	-- 没有条目 → 先建一条只绑定这台设备的空条目。封锁名称留空，用户在编辑页里加（本次会预填）。
+	if devname == "" then devname = mac end
+	if not remark_ok(devname) then devname = mac end
+	if not remark_ok(devname) then devname = "device" end
+	local newsec = uci:section("parentcontrol", "weburl", nil, {
+		enable = "1",
+		clients = mac .. "|",
+		remarks = devname,
+		-- 额度（分钟/天）：平日 sd / 节假日 hd 各一份；不写 *_unlimited 也不写时段
+		-- ⇒ pc_entry_unlimited 看到 _quota 非空 ⇒ 有限额；pc_qwin_sec 无值 ⇒ 全天。
+		sd_quota = "60",
+		hd_quota = "60",
+	})
+	if not newsec then return { ok = false, error = "新建条目失败" } end
+	if uci:commit("parentcontrol") == false then
+		return { ok = false, error = "保存配置失败（uci commit 未成功）" }
+	end
+	-- 不在这里 reload：新条目还没有封锁名称，没规则要重建；用户保存编辑页时自会重建。
+	return { ok = true, section = newsec, created = true }
+end
+-- [/M.resolve_entry]
 
 -- 绑定状态纯函数（A95-1/A95-3；为可测性冻结）：
 --   "none" = 无绑定 MAC；"up" = 至少一个在线；"off" = 有绑定 MAC 但全部不在网。
