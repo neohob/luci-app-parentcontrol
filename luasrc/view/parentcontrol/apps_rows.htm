@@ -1,4 +1,10 @@
 <%+cbi/valueheader%>
+<style>
+/* r5f m1: the edit page does not load stats.htm, so the .pc-badge base rule
+   (padding / border-radius / font-size) has to live here too. The rule below is
+   byte-identical to the base rule in stats.htm so the two can be diffed. */
+.pc-badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; color: #f0f0f0; }
+</style>
 <%
 	-- 封锁名称行表（第 8 轮 R9/D17/ADR-018）：一行一个名称 + 该名称的域名/IP。
 	-- 服务端先渲染已有行（无 JS 时也能看、也能原样保存）；增删 / 序列化 / 逐行 AI 解析

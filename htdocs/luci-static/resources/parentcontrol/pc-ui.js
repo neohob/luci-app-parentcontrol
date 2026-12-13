@@ -103,9 +103,11 @@
 	function cleanName(v) {
 		return String(v || '').replace(/[\r\n\t|]+/g, ' ').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
 	}
-	// 域名列表必须是单行（换行在 apps 里是行分隔符）
+	// 域名列表必须是单行（apps 里换行是行分隔符、`|` 是名称/域名分隔符，
+	// 域名里出现会把一行拆成两列）；与 cleanName 的字符集对齐，但只清首尾 —— 域名
+	// 列表里的空格是有意义的分隔符，不能压成单空格。
 	function cleanDoms(v) {
-		return String(v || '').replace(/[\r\n\t]+/g, ' ').replace(/^\s+|\s+$/g, '');
+		return String(v || '').replace(/[\r\n\t|]+/g, ' ').replace(/^\s+|\s+$/g, '');
 	}
 	// res 里的数组一律过 Array.isArray + 字符串过滤：个别 LuCI 版本会把空表写成 {},
 	// concat 会把对象当元素追加成 [object Object] 脏数据（F4 的老教训）。

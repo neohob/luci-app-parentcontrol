@@ -41,7 +41,7 @@
 	.pc-kv b { color: #ccc; }
 	.pc-matrix th, .pc-matrix td { white-space: nowrap; text-align: right; }
 	.pc-matrix th:first-child, .pc-matrix td:first-child { text-align: left; }
-	.pc-dev-group td { background: rgba(255, 255, 255, 0.05); border-top: 2px solid #3c3c3c; color: #ccc; }
+	.pc-dev-group td, .pc-flow-un td { background: rgba(255, 255, 255, 0.05); border-top: 2px solid #3c3c3c; color: #ccc; }
 	/* pc-dev-entry-matrix：矩阵可按设备展开条目子行（
 	   设备行可点、单条目设备不可点；子行首列缩进 + 虚线分隔便于区分层次）。 */
 	.pc-matrix-dev { cursor: pointer; }
@@ -61,26 +61,6 @@
 <div class="pc-dash">
 	<% if d.invariant_drift then %>
 	<div class="pc-badge bad" style="margin:4px 0"><%=T("统计台账校验失败（D12 不变式失配）：本页数字可能不可信，请把本行内容反馈给开发者。")%> <%=pcdata(d.invariant_drift)%></div>
-	<% end %>
-	<% if d.uncovered and d.uncovered.n > 0 then %>
-	<!-- D6：未覆盖设备提醒。数据只来自现有诊断行（今天、分钟 >= 1），零命中时整块不输出。 -->
-	<div class="pc-badge bad" style="display:block;margin:6px 0;padding:6px 8px;line-height:1.6">
-		<%=T("发现 ")..d.uncovered.n..T(" 台设备在命中被封锁的域名，但它们不在任何条目的设备名单里 —— 这些流量没有被计时，也不会被封。")%>
-		<% if d.uncovered.total and d.uncovered.total > 0 then %><%=T("今日合计 ")..d.uncovered.total..T(" 分钟")%><% end %>
-		<% if d.uncovered.top and #d.uncovered.top > 0 then %>
-		<br/><%=T("命中最多：")%>
-		<% for _ui, _u in ipairs(d.uncovered.top) do %><% if _ui > 1 then %>、<% end %><%=pcdata(_u.device)%><% if _u.ip and _u.ip ~= "" then %> (<%=pcdata(_u.ip)%>)<% end %> <%=_u.minutes%> <%=T("分")%><% end %>
-		<% end %>
-		<br/><%=T("处理办法：打开对应条目，把上面这些设备加进「限制设备」列表。")%>
-		<% local _seen = {} %>
-		<% for _ui, _u in ipairs(d.uncovered.top) do %>
-		<!-- L10：按条目 key 去重 —— 两台设备 top1 同一条目时不得出重复链接 -->
-		<% local _mk = tostring(_u.key or ""):match("^(%w+)_(%d+)$") %>
-		<% if _mk and not _seen[_u.key] then _seen[_u.key] = true %>
-		 <a href="<%=url("admin/control/parentcontrol/weburl_edit")%>/<%=pcdata(_u.key)%>"><%=pcdata(_u.entry or _u.key)%></a>
-		<% end %>
-		<% end %>
-	</div>
 	<% end %>
 	<div class="pc-kv">
 		<b><%=pcdata(m.date or "-")%></b>
@@ -135,7 +115,7 @@
 	<% end %>
 
 	<h3><%=T("设备全流量排行（今天）")%></h3>
-	<% if #(d.flows or {}) == 0 then %>
+	<% if #(d.flow_groups or {}) == 0 then %>
 		<!-- M1d：acct 计数器被关时排行必然为空 —— 要区分「没开」与「没上网」，
 		     否则用户会以为设备没流量。flow_state 只允许出现在下面的等值比较里。 -->
 		<% if d.flow_state == "off" then %>
@@ -148,39 +128,85 @@
 		<tr><th><%=T("设备")%></th><th><%=T("目标")%></th>
 			<th class="num"><%=T("下行")%></th><th class="num"><%=T("上行")%></th>
 			<th class="num"><%=T("合计")%></th><th><%=T("状态")%></th><th><%=T("操作")%></th></tr>
-		<% for _, f in ipairs(d.flows) do
-			local function mb(b) return string.format("%.2f MB", (b or 0) / 1048576) end
+		<% local function mb(b) return string.format("%.2f MB", (b or 0) / 1048576) end %>
+		<% for gi, g in ipairs(d.flow_groups) do
+			-- R6：一台设备一块。data-pc-dev 用 900000+gi 这类**高位编号**，
+			-- 否则会和下面那张设备矩阵的 data-pc-dev（从 1 起）撞号，
+			-- 撞号会让点一个折叠同时展开两块（pcMatrixToggle 按数字全表扫）。
+			-- r5b（抄 S2 真点击复现的根因）：同一块里有**两级**折叠，两级必须
+			-- 各用一套编号 —— 已纳入组 900000+gi、未纳入组 950000+gi。
+			-- 不变量：gi < 50000 时 900000+gi 与 950000+gi 两区间不相交，且都
+			-- 落在矩阵 1 起小整数之外 ⇒ 点「未纳入」只动未纳入明细，不会连带
+			-- 折掉已纳入明细（pcMatrixToggle 对同 owner 全组置同态）。
+			local gdev = 900000 + gi
+			local gun = 950000 + gi
 		%>
-		<tr>
-			<td><%=pcdata(f.host or f.mac or "")%></td>
+		<% if (g.inc_n or 0) > 0 then %>
+		<tr class="pc-dev-group" onclick="pcMatrixToggle(this)" data-pc-dev="<%=gdev%>">
+			<td colspan="7"><b><span class="pc-matrix-caret">▾</span> <%=T("设备：")%><%=pcdata(g.host or g.mac or "")%></b>
+				<span class="muted"> <%=T("合计")%> <%=mb(g.total)%></span></td>
+		</tr>
+		<% else %>
+		<!-- inc_n==0（真机上的常态：今日流量全指向未监控目标）⇒ 没有已纳入明细可开合，
+		     这行就是一个纯标题行：不挂 onclick / data-pc-dev / caret，避免出现「点了只翻箭头」
+		     的空操作行。 -->
+		<tr class="pc-dev-group">
+			<td colspan="7"><b><%=T("设备：")%><%=pcdata(g.host or g.mac or "")%></b>
+				<span class="muted"> <%=T("合计")%> <%=mb(g.total)%></span></td>
+		</tr>
+		<% end %>
+		<% for _, f in ipairs(g.inc or {}) do %>
+		<tr data-pc-owner="<%=gdev%>">
+			<td class="muted"><%=pcdata(f.host or f.mac or "")%></td>
 			<td class="muted" style="white-space:normal"><%=pcdata(f.ptr or f.target or "")%>
 				<% if f.ptr then %><span class="muted" style="opacity:.6">（<%=pcdata(f.target or "")%>）</span><% end %></td>
 			<td class="num muted"><%=mb(f.down)%></td>
 			<td class="num muted"><%=mb(f.up)%></td>
 			<td class="num"><b><%=mb(f.total)%></b></td>
+			<td><span class="pc-badge ok"><%=T("已在监控")%></span></td>
+			<td><span class="muted">-</span></td>
+		</tr>
+		<% end %>
+		<% if (g.inc_more or 0) > 0 then %>
+		<tr class="muted" data-pc-owner="<%=gdev%>"><td colspan="7"><%=T("还有 ")..g.inc_more..T(" 条已纳入统计的目标未显示")%></td></tr>
+		<% end %>
+		<% if (g.un_n or 0) > 0 then %>
+		<!-- 未纳入统计的一组：汇总行可点，明细行（前 10 条）服务端一次性渲染 + display:none，
+		     复用 pcMatrixToggle 的折叠机制，不做 AJAX 拉取。 -->
+		<tr class="pc-flow-un" onclick="pcMatrixToggle(this)" data-pc-dev="<%=gun%>">
+			<td colspan="7"><b><span class="pc-matrix-caret">▸</span> <%=T("未纳入统计：")%><%=g.un_n%> <%=T("个目标")%></b>
+				· <%=T("合计")%> <%=mb(g.un_total)%>
+				<span class="muted"><%=T("（点开看前 10 条）")%></span></td>
+		</tr>
+		<% for _, f in ipairs(g.un_top or {}) do %>
+		<tr data-pc-owner="<%=gun%>" style="display:none">
+			<td class="muted"><%=pcdata(f.host or f.mac or "")%></td>
+			<td class="muted" style="white-space:normal"><%=pcdata(f.ptr or f.target or "")%>
+				<% if f.ptr then %><span class="muted" style="opacity:.6">（<%=pcdata(f.target or "")%>）</span><% end %></td>
+			<td class="num muted"><%=mb(f.down)%></td>
+			<td class="num muted"><%=mb(f.up)%></td>
+			<td class="num"><b><%=mb(f.total)%></b></td>
+			<td><span class="pc-badge off"><%=T("未监控")%></span></td>
 			<td>
-				<% if f.monitored then %><span class="pc-badge ok"><%=T("已在监控")%></span>
-				<% else %><span class="pc-badge off"><%=T("未监控")%></span><% end %>
-			</td>
-			<td>
-				<% if f.monitored then %>
-					<span class="muted">-</span>
-				<% else %>
-					<input type="button" class="btn cbi-button cbi-button-apply" style="padding:2px 8px"
-						value="<%=T("加入额度统计")%>"
-						data-mac="<%=pcdata(f.mac or "")%>" data-target="<%=pcdata(f.target or "")%>"
-						data-name="<%=pcdata(f.ptr or f.target or "")%>"
-						data-dev="<%=pcdata(f.host or "")%>"
-						onclick="pcFlowWatch(this, '<%=url("admin/control/parentcontrol/flow_watch")%>', pcTok)" />
-				<% end %>
+				<input type="button" class="btn cbi-button cbi-button-apply" style="padding:2px 8px"
+					value="<%=T("加入额度统计")%>"
+					data-mac="<%=pcdata(f.mac or "")%>" data-target="<%=pcdata(f.target or "")%>"
+					data-name="<%=pcdata(f.ptr or f.target or "")%>"
+					data-dev="<%=pcdata(f.host or "")%>"
+					onclick="pcFlowWatch(this, '<%=url("admin/control/parentcontrol/flow_watch")%>', pcTok)" />
 			</td>
 		</tr>
+		<% end %>
+		<% if (g.un_more or 0) > 0 then %>
+		<tr data-pc-owner="<%=gun%>" style="display:none"><td colspan="7" class="muted"><%=T("还有 ")..g.un_more..T(" 条未显示")%></td></tr>
+		<% end %>
+		<% end %>
 		<% end %>
 	</table>
 	<div class="muted" style="margin-top:6px">
 		<%=T("合计（全部设备×目标）：")%><b><%=string.format("%.2f MB", (d.flow_total or 0) / 1048576)%></b>
 		· <%=T("共")%> <b><%=d.flow_n or 0%></b> <%=T("条")%>
-		<% if (d.flow_n or 0) > #d.flows then %>（<%=T("表内只列流量最大的")%> <%=#d.flows%> <%=T("条")%>）<% end %>
+		<br/><%=T("表内按设备分组，每组最多列 10 条已纳入与 10 条未纳入；上方合计为全部设备与目标的全量。")%>
 		<br/><%=T("口径：只采样「已启用条目绑定的设备」的全部外网流量，含绕过黑名单的部分 —— 用来发现「该管但没管」的目标。点「加入额度统计」会直接跳到这台设备那一条网址过滤条目的编辑页，并把这一条目标<b>预填</b>进「封锁名称」（标为「未保存」）——<b>不会替你保存</b>，核对后点那页底部的「保存并应用」才生效（约 15–30 秒重建规则）。这台设备还没有条目时，会先建一条只绑定它的条目（默认额度 <b>60 分钟/天</b>，平日与节假日各一份，不限时段），再进去预填。")%>
 	</div>
 	<% end %>
@@ -229,7 +255,7 @@
 			</tr>
 			<% end %>
 			<tr>
-				<td><%=pcdata(r.name)%><% if r.stale then %> <span class="muted"><%=T("（已停用或已删除）")%></span><% end %><!-- D6-v2：这一行（条目）有未覆盖设备在命中时给出徽标（数量 + 跳编辑页），零命中不渲染元素。 --><% if (r.uncovered or 0) > 0 then %> <% local _bu = tostring(r.key or ""):match("^(%w+)_(%d+)$") %><% if _bu then %><a class="pc-badge bad" href="<%=url("admin/control/parentcontrol/weburl_edit")%>/<%=pcdata(r.key)%>"><%=r.uncovered%> <%=T("台未覆盖设备命中")%></a><% else %><span class="pc-badge bad"><%=r.uncovered%> <%=T("台未覆盖设备命中")%></span><% end %><% end %></td>
+				<td><%=pcdata(r.name)%><% if r.stale then %> <span class="muted"><%=T("（已停用或已删除）")%></span><% end %></td>
 				<td class="num"><%=r.minutes%> <%=T("分")%></td>
 				<td class="num"><%=math.floor(r.minutes / (d.hist_days > 0 and d.hist_days or 1) + 0.5)%> <%=T("分")%></td>
 				<td><%=bar(r.share)%> <span class="muted"><%=r.share%>%</span></td>
@@ -238,6 +264,7 @@
 		</table>
 		<div class="muted" style="margin-top:6px">
 			<%=T("条目按设备分组展示；条目即「要封锁的名称」（按其域名/IP 计时）。")%>
+			<br/><%=T("只统计已启用的条目；未启用的条目（含历史用量）不出现在本表，也不计入本表的合计与占比。顶部「总计」仍含全部条目。")%>
 		</div>
 		<% end %>
 		<% if #d.dev_rows > 0 then %>
@@ -314,7 +341,7 @@
 			</tr>
 			<% for _, s in ipairs(r.subs.rows) do %>
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-key="<%=pcdata(r.key)%>" data-pc-row="<%=pcdata(s.target)%>" style="display:none">
-				<td><% if s.ptr and s.ptr ~= "-" then %><b><%=pcdata(s.ptr)%></b><% else %>-<% end %> <span class="muted" style="font-size:11px"><%=pcdata(s.target)%></span><% if s.solo then %> <span class="muted"><%=pcdata(T("（仅未覆盖设备命中，不计入名称分钟）"))%></span><% end %>
+				<td><% if s.ptr and s.ptr ~= "-" then %><b><%=pcdata(s.ptr)%></b><% else %>-<% end %> <span class="muted" style="font-size:11px"><%=pcdata(s.target)%></span>
 					<span class="muted" data-pc-infer="1"></span>
 					<button type="button" class="btn cbi-button cbi-button-small" onclick="pcApplyOne(this)"
 						data-pc-key="<%=pcdata(r.key)%>" data-pc-target="<%=pcdata(s.target)%>" data-pc-name="<%=pcdata(s.service or "")%>"><%=T("归入条目")%></button><span class="muted" data-pc-apply="1"></span>

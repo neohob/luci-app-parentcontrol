@@ -300,7 +300,9 @@ function M.collect(raw)
 	--    off/gone）—— 历史/重置里已停用、已删除的 key 也有名字。三处回退链
 	--    （key_rows/reset_rows/诊断 entry）统一为
 	--      dlabel[key] or (d.names[key] and d.names[key].label) or ("条目 #" .. (idx+1))
-	--    绝不回退原始 key；stale 判据 = state ~= "on"（d.names 缺该 key 视为 stale）。
+	--    绝不回退原始 key。
+	--    key_rows 侧：缺键视为启用（与 key_on 的 `or "on"` 对齐，老数据升级不掉内容）；
+	--    仅 reset_rows 视缺键为 stale（那张表不受 key_on 门控，见 :736）。
 	local labels = {}
 	for _, e in ipairs(d.entries) do labels[e.key] = e end
 	for key, nm in pairs(d.names or {}) do
@@ -328,8 +330,21 @@ function M.collect(raw)
 			d.key_totals[key] = (d.key_totals[key] or 0) + v
 		end
 	end
+	-- R7-b（用户裁决「未启用条目完全不显示」）：enable=0 的条目在下面三处归约里**一行都不出现**
+	-- （key_rows / dev_rows / dev_day_rows / dev_key_day_rows）。名单缺行（老数据/老 shell）
+	-- 视为启用 —— 判据沿用 D6 的老口径 `or "on"`，绝不改成 `or "off"`。
+	local function key_on(key)
+		return (dstate[key] or "on") == "on"
+	end
+	-- 占比分母：过滤后若继续用 sum（含未启用条目）占比之和会 < 100%，故另算只含已启用条目的
+	-- sum_on 作分母；d.hist_sum / d.days[].minutes（顶部柱状图与「总计」行）**保持全量**。
+	local sum_on = 0
+	for key, v in pairs(d.key_totals) do
+		if key_on(key) then sum_on = sum_on + v end
+	end
 	local rows = {}
 	for key, v in pairs(d.key_totals) do
+		if key_on(key) then
 		local e = labels[key]
 		local _ix = key_idx(key)
 		rows[#rows + 1] = {
@@ -337,11 +352,15 @@ function M.collect(raw)
 			-- A50/D34 统一回退链（永不裸 key；A55：nz 让空串也回退，idx 解析失败退「条目 #?」）
 			name = nz(dlabel[key], nz(d.names[key] and d.names[key].label,
 				"条目 #" .. (_ix and _ix + 1 or "?"))),
-			stale = (dstate[key] or "off") ~= "on",
+			-- n19（r5b）：默认值与 key_on 对齐（那边 `or "on"`）。R7 起已停用条目直接
+			-- 从三表剔除 ⇒ 本行只在 key_on 为真时执行，stale 恒 false；字段保留只为
+			-- reset_rows / 矩阵旧路径继续有值可读，行为零变化。
+			stale = (dstate[key] or "on") ~= "on",
 			device = e and e.device or "",
 			minutes = v,
-			share = (sum > 0) and math.floor(v * 100 / sum + 0.5) or 0,
+			share = (sum_on > 0) and math.floor(v * 100 / sum_on + 0.5) or 0,
 		}
+		end
 	end
 
 	-- 6) 按设备（把该设备下各条目 30 天用量相加；设备口径：能映射到设备名 device ~= ""）
@@ -354,7 +373,7 @@ function M.collect(raw)
 	local drows = {}
 	for dev, v in pairs(d.dev_totals) do
 		drows[#drows + 1] = { device = dev, minutes = v,
-			share = (sum > 0) and math.floor(v * 100 / sum + 0.5) or 0 }
+			share = (sum_on > 0) and math.floor(v * 100 / sum_on + 0.5) or 0 }
 	end
 	table.sort(drows, function(a, b) return a.minutes > b.minutes end)
 	d.dev_rows = drows
@@ -384,7 +403,7 @@ function M.collect(raw)
 		for key, v in pairs(ledger[day.date]) do
 			local ent = labels[key]
 			local dev = (ent and ent.device) or ""
-			if dev ~= "" then
+			if dev ~= "" and key_on(key) then
 				devmap[dev] = devmap[dev] or {}
 				devmap[dev][day.date] = (devmap[dev][day.date] or 0) + v
 			end
@@ -410,7 +429,7 @@ function M.collect(raw)
 		for key, v in pairs(ledger[day.date]) do
 			local ent = labels[key]
 			local dev = (ent and ent.device) or ""
-			if dev ~= "" then
+			if dev ~= "" and key_on(key) then
 				local dk = devkey[dev]
 				if not dk then dk = {}; devkey[dev] = dk end
 				local kk = dk[key]
@@ -591,9 +610,9 @@ function M.collect(raw)
 							total = (sn > 0) and stot or nil,
 							ptr = ptr,
 							service = svc,
-							-- design §4.2：未覆盖设备独占的目标有 t 行、但名称分钟只算名单内
-							-- 设备 ⇒ 不产生 n(0) 分钟。不标一句，用户看到「明细有 12 分钟、
-							-- 上面只有 3 分钟」会以为是 bug。
+							-- design §4.2：不在名单内的设备独占的目标有 t 行、但名称分钟只算
+							-- 名单内设备 ⇒ 不产生 n(0) 分钟。不标一句，用户看到「明细有 12
+							-- 分钟、上面只有 3 分钟」会以为是 bug。
 							solo = ((tmv or 0) > 0 and n0 == 0) and true or nil }
 					end
 				end
@@ -618,7 +637,7 @@ function M.collect(raw)
 				end
 			end
 			-- 出现条件：有 nr=0 的名称分钟记录（has0），**或** 有 nr=0 目标的每目标分钟
-			-- （subs）。后者必须留着：未覆盖设备独占的目标永远不会有 n(0) 分钟，
+			-- （subs）。后者必须留着：名单外设备独占的目标永远不会有 n(0) 分钟，
 			-- 只看 has0 会让这些目标在页面上彻底消失。
 			if not (has0 or subs) then return nil end
 			local by, total, nrec = {}, 0, 0
@@ -714,6 +733,8 @@ function M.collect(raw)
 			-- A50/D34 统一回退链（同 key_rows；A55：nz 让空串也回退，永不裸 key）
 			name = nz(dlabel[r.key], nz(d.names[r.key] and d.names[r.key].label,
 				"条目 #" .. (_ix and _ix + 1 or "?"))),
+			-- 注意：此处**不**跟着改成 "on" —— resets 表不在 R7 的「三表剔除」范围内，
+			-- 已停用条目的历史重置行仍应标 stale（区别于上面 key_rows 的恒 false）。
 			stale = (dstate[r.key] or "off") ~= "on",
 			device = e and e.device or "",
 			before = r.before,
@@ -726,61 +747,6 @@ function M.collect(raw)
 	while #rr > 60 do table.remove(rr) end
 	d.reset_rows = rr
 
-	-- 9b) P-C/D6：未覆盖设备提醒。数据直接来自 diag 行（今天、分钟 >= 1），
-	--     不新增采集、不新增 iptables 调用（D1）。零命中 => n = 0，模板连容器都不渲染。
-	-- 同一台设备命中多个未覆盖条目时按设备聚合：台数不重复计、分钟相加，
-	-- keys 保留它命中的所有条目（模板的「查看」链到分钟最高的那个条目）。
-	local uncmap, uncord = {}, {}
-	for _, r in ipairs(d.diag or {}) do
-		if (tonumber(r.minutes) or 0) >= 1 then
-			local _ix = key_idx(r.key)
-			-- 行内 name（shell 三档回退保证非空）→ 权威名单 → 「条目 #N」，与矩阵同一回退链。
-			local _entry = (r.name ~= nil and r.name ~= "") and r.name
-				or nz(dlabel[r.key], nz(d.names[r.key] and d.names[r.key].label,
-					"条目 #" .. (_ix and _ix + 1 or "?")))
-			r.device = r.device or M.device_name(r.mac)
-			r.entry = _entry
-			-- 条目已停用/已删除：其封锁规则已清理，但历史诊断计数仍保留（提醒据此排除）。
-			-- 判据与矩阵同一套：权威名单 state ~= "on"；名单缺行（老数据源）视为启用。
-			r.stale = ((dstate[r.key] or "on") ~= "on")
-			local m = r.mac
-			local u = uncmap[m]
-			if not u then
-				u = { device = r.device, mac = m, ip = r.ip,
-					hostname = r.hostname, minutes = 0, key = r.key,
-					entry = r.entry, keys = {} }
-				uncmap[m] = u
-				uncord[#uncord + 1] = u
-			end
-			u.minutes = u.minutes + (r.minutes or 0)
-			u.keys[#u.keys + 1] = { key = r.key, entry = r.entry,
-				minutes = r.minutes or 0 }
-		end
-	end
-	local unctot = 0
-	for _, u in ipairs(uncord) do
-		unctot = unctot + u.minutes
-		table.sort(u.keys, function(x, y)
-			if x.minutes ~= y.minutes then return x.minutes > y.minutes end
-			return x.key < y.key
-		end)
-		u.key, u.entry = u.keys[1].key, u.keys[1].entry
-	end
-	table.sort(uncord, function(x, y)
-		if x.minutes ~= y.minutes then return x.minutes > y.minutes end
-		return (x.mac or "") < (y.mac or "")
-	end)
-	local utop = {}
-	for i = 1, math.min(3, #uncord) do utop[i] = uncord[i] end
-	d.uncovered = { n = #uncord, total = unctot, top = utop }
-	-- 条目行上的徽标计数：「这一行有 N 台设备在命中」
-	local uncbykey = {}
-	for _, u in ipairs(uncord) do
-		for _, kk in ipairs(u.keys) do
-			uncbykey[kk.key] = (uncbykey[kk.key] or 0) + 1
-		end
-	end
-	for _, r in ipairs(d.key_rows or {}) do r.uncovered = uncbykey[r.key] or 0 end
 
 	-- ---------- 全流量排行（flow 行）----------
 	-- 口径：只含「已启用条目绑定的设备」（shell 侧 sample_traffic 已按设备过滤），
@@ -805,17 +771,54 @@ function M.collect(raw)
 				}
 			end
 		end
-		table.sort(rows, function(a, b)
+		-- R6（第 5 轮 / 用户裁决）：改成**按设备分组**再截断 —— 原来的全局 TOP-100 会被
+		-- 一两条话痨设备霸屏，用户要的是「每台设备自己的前 10 条」。
+		-- 组内两类：已纳入额度统计的（monitored）进 inc，其余进 un；各自 total 降序并列 target 升序。
+		local order = function(a, b)
 			if a.total ~= b.total then return a.total > b.total end
-			if a.mac ~= b.mac then return a.mac < b.mac end
 			return a.target < b.target
+		end
+		local GROUP_CAP = 10
+		local gmap, gord = {}, {}
+		for _, r in ipairs(rows) do
+			local g = gmap[r.mac]
+			if not g then
+				g = { mac = r.mac, host = nil, total = 0,
+					inc = {}, un_top = {}, inc_n = 0, un_n = 0, un_total = 0 }
+				gmap[r.mac] = g
+				gord[#gord + 1] = g
+			end
+			-- 设备名：组内第一个非空 host 优先（同一 MAC 的 host 本应一致，取先到的即可）。
+			if (not g.host or g.host == "") and r.host ~= "" then g.host = r.host end
+			g.total = g.total + r.total
+			if r.monitored then
+				g.inc_n = g.inc_n + 1
+				g.inc[#g.inc + 1] = r
+			else
+				g.un_n = g.un_n + 1
+				g.un_total = g.un_total + r.total
+				g.un_top[#g.un_top + 1] = r
+			end
+		end
+		for _, g in ipairs(gord) do
+			table.sort(g.inc, order)
+			table.sort(g.un_top, order)
+			-- inc_n / un_n / un_total / total 是**全量**（模板的「还有 N 条」与合计据此），
+			-- 截断只作用在 inc / un_top 两个列表本身。
+			g.inc_more = g.inc_n - math.min(g.inc_n, GROUP_CAP)
+			g.un_more = g.un_n - math.min(g.un_n, GROUP_CAP)
+			while #g.inc > GROUP_CAP do table.remove(g.inc) end
+			while #g.un_top > GROUP_CAP do table.remove(g.un_top) end
+			if not g.host or g.host == "" then g.host = M.device_name(g.mac) end
+		end
+		table.sort(gord, function(a, b)
+			if a.total ~= b.total then return a.total > b.total end
+			return (a.mac or "") < (b.mac or "")
 		end)
-		-- 合计必须覆盖全量（不被 TOP-100 截断），否则「排行合计」会被误当成全部流量。
+		-- 合计与条数仍覆盖全量（不被分组截断），否则「排行合计」会被误当成全部流量。
 		local gtot = 0
 		for _, r in ipairs(rows) do gtot = gtot + r.total end
-		local top = {}
-		for i = 1, math.min(#rows, 100) do top[i] = rows[i] end
-		d.flows, d.flow_total, d.flow_n = top, gtot, #rows
+		d.flow_groups, d.flow_total, d.flow_n = gord, gtot, #rows
 	end
 
 	return d

@@ -1613,7 +1613,10 @@ pc_monitored_macs() {
 	printf '%s' "$_out" | tr '|' '\n' | tr -d ' ' | awk 'NF{print tolower($0)}' | sort -u | tr '\n' '|'
 }
 
-# 已监控目标集合（小写域名/IP）。apps 形如 `名称|域名1,域名2`，先砍掉名称段再按 , 与空白切。
+# 已监控目标集合（小写域名/IP）。apps 形如 `名称|域名1,域名2`，先砍掉名称段，
+# 再按 `, ; 空白 、 ， ；` 切开（与前端 splitTokens 的 `[\s,;、，；]+` 同集）。
+# 注意：全角分隔符必须用 `s/、/ /g` 这类**整串**替换，不得写进字符类 —— busybox
+# 的 sed/tr 是字节级的，多字节字符进 char class 会按单字节拆，误清别的 UTF-8 字节。
 pc_monitored_targets() {
 	local _m _i _apps
 	for _m in $PC_MODULES; do
@@ -1621,7 +1624,8 @@ pc_monitored_targets() {
 			_apps=$(pc_uget "@${_m}[${_i}].apps")
 			[ -n "$_apps" ] && printf '%s\n' "$_apps"
 		done
-	done | sed 's/^[^|]*|//' | tr ', ' '\n\n' | awk 'NF{print tolower($0)}' | sort -u
+	done | sed -e 's/^[^|]*|//' -e 's/、/ /g' -e 's/，/ /g' -e 's/；/ /g' \
+		| tr ',; \t' '\n\n\n\n' | awk 'NF{print tolower($0)}' | sort -u
 }
 
 traffic_dir() { echo "$USAGE_DIR/traffic"; }
