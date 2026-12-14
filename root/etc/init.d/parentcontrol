@@ -1341,18 +1341,25 @@ diag_bump_c() { # $1=key $2=mac $3=ip $4=hostname
 	return 0
 }
 
-# n <entry_key> <名称行号> <minutes>（行号 0 = 未归类）—— 本设备额度按封锁名称的分类：
+# n <entry_key> <名称行号> <minutes> [<目标>]（行号 0 = 未归类）—— 本设备额度按封锁名称的分类：
 # 仅在 sample_counters 已为该 key 记了 1 分钟额度（fired.<key>）时由 sample_diag_counters
-# （或无诊断链时的兜底）调用一次；同一额度分钟只归一个名称。
-diag_bump_n() { # $1=key $2=名称行号
+# （或无诊断链时的兜底）调用一次；同一额度分钟只归一个名称。第 5 列是该分钟的**赢家目标**
+# （pc-quota-attribution A1），可空 —— 空时行为与旧 4 列逐字节等价。
+diag_bump_n() { # $1=key $2=名称行号 $3=赢家目标（可空）
 	local _f _now
 	_f=$(diag_file); _now=$(date +%H:%M:%S)
 	mkdir -p "$USAGE_DIR/diag"
 	[ -f "$_f" ] || : > "$_f"
-	awk -F'\t' -v OFS='\t' -v k="$1" -v nr="$2" '
-		$1 == "n" && $2 == k && $3 == nr { $4 = $4 + 1; hit = 1 }
+	# $3=该额度分钟的赢家目标（第 5 列，可空）。空时**不写第 5 列** ⇒ 与旧 4 列行逐字节等价；
+	# `$5 == tg` 对旧 4 列行成立（$5 与 tg 都是 ""）⇒ 旧数据不分裂、不合并错。
+	awk -F'\t' -v OFS='\t' -v k="$1" -v nr="$2" -v tg="$3" '
+		$1 == "n" && $2 == k && $3 == nr && $5 == tg { $4 = $4 + 1; hit = 1 }
 		{ print }
-		END { if (!hit) print "n", k, nr, 1 }' "$_f" > "$_f.new" && mv "$_f.new" "$_f"
+		END {
+			if (hit) exit
+			if (tg == "") print "n", k, nr, 1
+			else print "n", k, nr, 1, tg
+		}' "$_f" > "$_f.new" && mv "$_f.new" "$_f"
 	return 0
 }
 
@@ -1366,7 +1373,7 @@ sample_diag_counters() { # $1=阈值（字节）
 	# 循环内 eval 取变量 = $O(1)$。diag_map_get 函数体保留（W149）；awk 汇总格式不变（W148）。
 	# 键名来自 iptables 链名（产品侧为 [A-Za-z0-9_]；`.` 赋值不能含 `-`），值为 awk 数字。
 	# R1-M1：变量名带 PC_DIAG_GEN 世代前缀，同进程缩表重入时「未命中」不吃上一轮陈旧非零。
-	local _thr _key _m _i _n _v _bf _d _mac _tg _dump _tf _hosts _ip _hn _k _map _ln _b _r _NL _pak _dead _req _nr _rest _ex _exb _buf _d_unc _d_all _fired _win_nr _win_d _dns_tg _dns_d _dns_nr _a _vn
+	local _thr _key _m _i _n _v _bf _d _mac _tg _dump _tf _hosts _ip _hn _k _map _ln _b _r _NL _pak _dead _req _nr _rest _ex _exb _buf _d_unc _d_all _fired _win_nr _win_d _win_tg _dns_tg _dns_d _dns_st _a _vn
 	[ -n "$ipt" ] || return 0
 	# 没装诊断链（未启用 / 无未覆盖客户端）就不采样
 	$ipt -t mangle -n -L "$TAGD" >/dev/null 2>&1 || return 0
@@ -1423,7 +1430,7 @@ sample_diag_counters() { # $1=阈值（字节）
 	for _key in $(pc_active_keys); do _m=${_key%%_*}; _i=${_key#*_}
 		[ "$_m" = "weburl" ] || continue; $ipt -t mangle -n -L "PCAD_$_key" >/dev/null 2>&1 || continue
 		_fired=0; [ -f "$STATE_DIR/fired.$_key" ] && _fired=1
-		_win_nr=0; _win_d=0; _dns_tg=; _dns_d=0
+		_win_nr=0; _win_d=0; _win_tg=; _dns_tg=; _dns_d=0
 		_n=0; diag_targets "$_m" "$_i" > "$_tf"
 		# D1-v2：.map 每 key 只读一次（不进 per-target 循环），拼成 `|target<TAB>nr|…` 供查。
 		# 缺 .map（老 shell / 没跑过 refresh_ips）⇒ 空串 ⇒ 所有目标归 nr=0（未归类，D7 回退）。
@@ -1477,7 +1484,7 @@ sample_diag_counters() { # $1=阈值（字节）
 			if [ "$_fired" = 1 ] && [ "$_d" -gt 0 ] && [ "$_d" -ge "$_thr" ]; then
 				_nr=0; _rest=${_req#*"|$_tg$TAB"}; [ "$_rest" = "$_req" ] || _nr=${_rest%%"|"*}
 				case "$_nr" in ''|*[!0-9]*) _nr=0 ;; esac
-				[ "$_d" -gt "$_win_d" ] && { _win_d=$_d; _win_nr=$_nr; }
+				[ "$_d" -gt "$_win_d" ] && { _win_d=$_d; _win_nr=$_nr; _win_tg=$_tg; }
 				# DNS 归属只认 IP/CIDR 目标（明文串不是应答 IP）；过阈 IP 里流量最大者供 dns_unique_nr。
 				case "$_tg" in
 				[0-9]*.[0-9]*.[0-9]*.[0-9]*/*|[0-9]*.[0-9]*.[0-9]*.[0-9]*|*:*/*|*:*)
@@ -1486,12 +1493,17 @@ sample_diag_counters() { # $1=阈值（字节）
 				esac
 			fi
 		done < "$_tf"
-		# 额度本 tick 已记 1 分钟 ⇒ 归到赢家名称。ADR-1：DNS 唯一归属优先；多名称冲突强制 nr=0；无 DNS 证据回退 .map/诊断赢家。
+		# 额度本 tick 已记 1 分钟 ⇒ 归到赢家名称。ADR-1（已修订）：DNS 唯一归属优先；
+		# **冲突回退结构性映射（.map 赢家）**，不再强制 nr=0；无 DNS 证据同样回退 .map 赢家。
+		# 只有 .map 也没有归属（赢家 nr=0）时才计未归类。
 		if [ "$_fired" = 1 ]; then
-			_dns_nr=
-			[ -n "$_dns_tg" ] && _dns_nr=$(dns_unique_nr "$_key" "$_dns_tg")
-			case "$_dns_nr" in '') ;; *) _win_nr=$_dns_nr ;; esac
-			diag_bump_n "$_key" "$_win_nr"
+			_dns_st=
+			[ -n "$_dns_tg" ] && _dns_st=$(dns_attr_nr "$_key" "$_dns_tg")
+			case "$_dns_st" in
+			unique:*) _win_nr=${_dns_st#unique:}; _win_tg=$_dns_tg ;;
+			*) ;;   # conflict / none / 空 ⇒ 保留 .map 赢家（_win_nr/_win_tg）
+			esac
+			diag_bump_n "$_key" "$_win_nr" "$_win_tg"
 			rm -f "$STATE_DIR/fired.$_key"
 		fi
 		_n=0; for _mac in $(diag_clients "$_m" "$_i"); do _n=$((_n + 1))
@@ -1583,7 +1595,8 @@ sample_counters() {
 			[ "$_n" = 1 ] && _nr=1
 			;;
 		esac
-		diag_bump_n "$_key" "$_nr"
+		# 兜底路径无 per-target 信息 ⇒ 第 3 参明确传空（行仍 4 列，与旧行为逐字节等价）。
+		diag_bump_n "$_key" "$_nr" ""
 		rm -f "$_bf"
 	done
 }
@@ -2519,12 +2532,14 @@ rev_dns_names() { # $1=target
 	' "$USAGE_DIR/dnsmap" 2>/dev/null | sort -rn | head -n 10
 }
 
-# DNS→封锁名称唯一归属（pc-dns-attr / ADR-1）：
+# DNS→封锁名称归属（pc-dns-attr / ADR-1 修订）：三态查询，**唯一** awk 实现。
 #   $1=entry_key  $2=ip_or_cidr
-#   窗口内该目标恰好命中本条目 1 个封锁名称 → 打印 nr(≥1)；
-#   ≥2 个名称 → 打印 0（冲突，强制未归类）；
-#   无证据 → 打印空（调用方回退 .map / 诊断赢家）。
-dns_unique_nr() {
+#   窗口内该目标恰好命中本条目 1 个封锁名称 → 打印 `unique:<nr>`（nr≥1）；
+#   ≥2 个名称 → 打印 `conflict`（冲突）；
+#   无证据 → 打印空（= none）。
+# 采样侧据此决定：unique ⇒ 覆盖；conflict / none ⇒ **保留结构性映射（.map）赢家**。
+# 旧语义由下面的 dns_unique_nr 薄包装保持（唯一⇒nr、冲突⇒0、无⇒空）。
+dns_attr_nr() {
 	local _key="$1" _tg="$2" _idx _apps _now _win _ttl _ar
 	case "$_key" in weburl_*) _idx=${_key#weburl_} ;; *) return 0 ;; esac
 	[ -n "$_tg" ] && [ -f "$USAGE_DIR/dnsmap" ] || return 0
@@ -2597,10 +2612,22 @@ dns_unique_nr() {
 	END {
 		c = 0; u = 0
 		for (r in nrs) { c++; u = r }
-		if (c == 1) print u + 0
-		else if (c >= 2) print 0
+		if (c == 1) print "unique:" u
+		else if (c >= 2) print "conflict"
 	}' "$USAGE_DIR/dnsmap" 2>/dev/null
 	unset PC_DNS_ATTR_APPS
+}
+
+# 旧对外语义薄包装（W323.1/W324.1/W323.2 钉死）：唯一⇒nr；冲突⇒0；无证据⇒空。
+# 只调用一次 dns_attr_nr，不复制 awk 实现。
+dns_unique_nr() { # $1=entry_key $2=ip_or_cidr
+	local _s
+	_s=$(dns_attr_nr "$1" "$2")
+	case "$_s" in
+	unique:*) printf '%s\n' "${_s#unique:}" ;;
+	conflict) printf '0\n' ;;
+	*) : ;;
+	esac
 }
 
 # 给某个目标拼线索串：先 PTR，再按 dnsmap count 降序；同名字去重；最多 3 个；用 ';' 连接。
@@ -3104,10 +3131,11 @@ stats_tsv_inner() {
 		# 诊断明细（第 8 轮 R13/D19）：
 		#   diag       <entry_key> <name> <mac> <ip> <hostname> <online> <today_minutes> <first> <last>
 		#   diagtgt    <entry_key> <target> <today_minutes>
-		#   diagntoday <entry_key> <名称行号> <today_minutes>（D1-v2：按名称按 tick 记一次，行号 0=未归类）
+		#   diagntoday <entry_key> <名称行号> <today_minutes> [<目标>]（D1-v2：按名称按 tick 记一次，行号 0=未归类；
+		#              第 5 列是 pc-quota-attribution A1 的赢家目标，可能为空 ⇒ 行尾多一个 TAB，解析侧必须容忍）
 		#   diagday    <YYYYMMDD> <entry_key> <mac> <minutes>
 		#   diagdaytgt <YYYYMMDD> <entry_key> <target> <minutes>（名称维度的历史日分钟，P-C/§ 4）
-		#   diagdayname <YYYYMMDD> <entry_key> <名称行号> <minutes>（D9，同上口径）
+		#   diagdayname <YYYYMMDD> <entry_key> <名称行号> <minutes> [<目标>]（D9，同上口径）
 		# 30 天窗口由 Lua 侧按日期过滤/补零（shell 不做日期算术，与 hist 同惯例）。
 		_dd="$USAGE_DIR/diag"
 		if [ -d "$_dd" ]; then
@@ -3128,13 +3156,13 @@ stats_tsv_inner() {
 						"$_key" "$_dname" "$_mac" "$_ip" "$_hn" "$_donl" "$_min" "$_first" "$_last"
 				done < "$_dtf"
 				awk -F'\t' '$1 == "t" { printf "diagtgt\t%s\t%s\t%s\n", $2, $3, $4 }' "$_dtf"
-				awk -F'\t' '$1 == "n" { printf "diagntoday\t%s\t%s\t%s\n", $2, $3, $4 }' "$_dtf"
+				awk -F'\t' '$1 == "n" { printf "diagntoday\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5 }' "$_dtf"
 			fi
 			for _df in $(ls -1 "$_dd" 2>/dev/null | tail -30); do
 				[ -f "$_dd/$_df" ] || continue
 				awk -F'\t' -v d="$_df" '
 					$1 == "t" && NF >= 4 { tr[++nt] = sprintf("diagdaytgt\t%s\t%s\t%s\t%s", d, $2, $3, $4) }
-					$1 == "n" && NF >= 4 { nr[++nn] = sprintf("diagdayname\t%s\t%s\t%s\t%s", d, $2, $3, $4) }
+					$1 == "n" && NF >= 4 { nr[++nn] = sprintf("diagdayname\t%s\t%s\t%s\t%s\t%s", d, $2, $3, $4, $5) }
 					$1 == "c" { s[$2 SUBSEP $3] += $6 }
 					END {
 						for (i = 1; i <= nt; i++) print tr[i]

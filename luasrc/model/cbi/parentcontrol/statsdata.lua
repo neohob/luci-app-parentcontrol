@@ -503,6 +503,9 @@ function M.collect(raw)
 			elseif ns <= 0 then
 				perf[dt] = { [0] = ent }
 			elseif ns ~= ent then
+				-- V3-2（r6-n1-t）：本页确实对个别行做了等比缩放 —— 页级标记，
+				-- 模板脚注据此明说「明细之和可能不等于该行合计」。
+				d.name_scaled = true
 				local scaled, used, best_nr, best_v = {}, 0, nil, -1
 				for nr, v in pairs(per) do
 					v = tonumber(v) or 0
@@ -527,13 +530,21 @@ function M.collect(raw)
 		end
 	end
 	-- 台账有额度、但整天没有任何 n 行：仍要能展开看到用量 → 记入未归类。
+	-- V4-1（r7 用户报障）：同时记下「纯靠台账补出来的额度」`ledfill[key][dt]`
+	-- （**只在实际插入时记**，该天已有名称记录的天绝不记，否则差额双计），
+	-- 供 name_subs 把这类天变成可见的差额行 —— 否则行上有分钟、subs 为 nil ⇒ 点不动。
+	local ledfill = {}
 	for dt, perkey in pairs(ledger) do
 		for key, ent in pairs(perkey) do
 			ent = tonumber(ent) or 0
 			if ent > 0 then
 				local perf = kdayname[key]
 				if not perf then perf = {}; kdayname[key] = perf end
-				if not perf[dt] then perf[dt] = { [0] = ent } end
+				if not perf[dt] then
+					perf[dt] = { [0] = ent }
+					ledfill[key] = ledfill[key] or {}
+					ledfill[key][dt] = ent
+				end
 			end
 		end
 	end
@@ -568,6 +579,169 @@ function M.collect(raw)
 		-- 或该条目有 appmap 里 nr=0 的目标），就生成一行 kind="name"/nr=0 并挂 subs。
 		-- 具名名称行仍然**只在 nmode 为真时**出现（多条目设备只补「（未归类）」这一行，
 		-- 不把每个名称都铺开 —— 那会让表爆炸）。
+		-- 名称行明细：该 (key, nr) 下的每目标额度分钟。
+		-- 数据源优先级：n 行赢家归属（diag_n_tgt / diag_day_ntgt）> 仅 nr=0 时可退回 t 口径。
+		-- r6-v2：明细必须挂到**每一条**封锁名称行（nr≥0），否则真机上「今天有 t 行但全映射到
+		-- nr≥1」时未归类明细全是 `-`；B 修好后未归类变 0 ⇒ 明细表彻底空掉。
+		local function name_subs(key, nr)
+			local amap = (d.app_map or {})[key] or {}
+			-- V3-1（r6-n1）：行号先折叠 —— `kdayname` 的父行是折叠后的（fold_nr），
+			-- 明细若不折叠，已删名称行（越界行号 ⇒ 折进未归类）的分钟既不在明细里、
+			-- 又会被当成差额。所有按 nr 取值的记录都遍历后筛 fold_nr(key,x)==nr。
+			local tgt_n = {}
+			for x, bt in pairs((d.diag_n_tgt or {})[key] or {}) do
+				if fold_nr(key, x) == nr then
+					for t, v in pairs(bt) do tgt_n[t] = (tgt_n[t] or 0) + (tonumber(v) or 0) end
+				end
+			end
+			-- V3-1 第 2 步：差额父行必须与明细**同源** —— 用原始 n 分钟（diag_n_today /
+			-- diag_day_name，折叠后），**不是**按台账缩放后的 kdayname。
+			-- 恒等式：明细 Σ ≤ raw（每条 n 分钟只落在某一个 (key, 折叠后行号, 目标) 上）。
+			local raw_today = 0
+			for x, v in pairs((d.diag_n_today or {})[key] or {}) do
+				if fold_nr(key, x) == nr then raw_today = raw_today + (tonumber(v) or 0) end
+			end
+			local raw_by, raw_total = {}, 0
+			-- V4-1（r7 用户报障）：「只有台账、连 n 行都没有」的天，显示值来自
+			-- `perf[dt] = { [0] = ent }` 兜底（上面 ledfill），而 raw_* 只认 n 行 ⇒
+			-- 这里用 ledfill 补上，并标 ledger_only 让模板换一句文案。兜底只产 nr=0。
+			local ledger_only = false
+			local _lf = (ledfill or {})[key] or {}
+			if nr == 0 and raw_today == 0 and _lf[today] then
+				raw_today = _lf[today]
+				ledger_only = true
+			end
+			for _, day in ipairs(d.days) do
+				if day.date ~= today then
+					local s = 0
+					for x, v in pairs(((d.diag_day_name or {})[day.date] or {})[key] or {}) do
+						if fold_nr(key, x) == nr then s = s + (tonumber(v) or 0) end
+					end
+					if s > 0 then
+						raw_by[day.date] = s
+						raw_total = raw_total + s
+					elseif nr == 0 and _lf[day.date] then
+						-- 历史天也只有台账：同一分支累加（不要另写一处再加，否则重复计）
+						raw_by[day.date] = _lf[day.date]
+						raw_total = raw_total + _lf[day.date]
+						ledger_only = true
+					end
+				end
+			end
+			raw_total = raw_total + raw_today
+			local function empty_subs()
+				return { head = { target = "目标", service = "反解主机名",
+					today = "今天", total = "近 30 天", note = "备注" },
+					rows = {}, sum_today = 0, sum_total = 0,
+					raw_today = raw_today, raw_total = raw_total,
+					ledger_only = ledger_only or nil } , 0
+			end
+			-- 具名名称行（nr≥1）没有「n 行赢家目标」就不可展开：t 行不带名称行号。
+			-- 但原始 n 分钟 > 0 时仍返回空明细（V3-3/r6-n2）：页面只显示差额行，
+			-- 「明细凑不出目标」本身可见，而不是整行消失。
+			if nr ~= 0 and next(tgt_n) == nil then
+				if (raw_today or 0) + (raw_total or 0) > 0 then return empty_subs() end
+				return nil, 0
+			end
+			local tgset, order = {}, {}
+			local function add(t)
+				if not tgset[t] then tgset[t] = true; order[#order + 1] = t end
+			end
+			for t in pairs(tgt_n) do add(t) end
+			for t, anr in pairs(amap) do
+				if (tonumber(anr) or 0) == nr then add(t) end
+			end
+			local tmin = {}
+			for _, r in ipairs(d.diag_tgt or {}) do
+				if r.key == key then tmin[r.target] = r.minutes end
+			end
+			local n0 = 0
+			if today then n0 = (((kdayname[key] or {})[today]) or {})[nr] or 0 end
+			local acc = {}
+			for _, tgt in ipairs(order) do
+				local sby, stot, sn, tmode = {}, 0, 0, nil
+				-- 今天一律取 n 行（diag_n_tgt），历史才走 diagdayname：两侧同源，
+				-- 且不会把今天的 n 分钟在「今天列」与「历史循环」里各算一次。
+				for _, day in ipairs(d.days) do
+					if day.date ~= today then
+						local v = 0
+						for x, bt in pairs(((d.diag_day_ntgt or {})[day.date] or {})[key] or {}) do
+							if fold_nr(key, x) == nr then v = v + (tonumber(bt[tgt]) or 0) end
+						end
+						if v > 0 then sby[day.date] = v; stot = stot + v; sn = sn + 1 end
+					end
+				end
+				local ntv = today and tgt_n[tgt] or nil
+				if ntv then sby[today] = ntv; stot = stot + ntv; sn = sn + 1 end
+				-- 仅未归类行允许退回「每目标活跃分钟」（t 行不带名称行号，无法归到 nr≥1）。
+				if sn == 0 and nr == 0 then
+					-- 只要走到这里就标 ※（tmode），哪怕 t 行也没值 —— 与改前一致：
+					-- 该目标没有任何额度分钟归属，这才是用户要知道的事实。
+					tmode = true
+					for _, day in ipairs(d.days) do
+						local v = ((d.diag_day_tgt or {})[day.date] or {})[key .. "|" .. tgt]
+						if v then sby[day.date] = v; stot = stot + v; sn = sn + 1 end
+					end
+				end
+				local _p = (d.ptr or {})[tgt]
+				local ptr = (_p and _p ~= "" and _p ~= "-") and _p or nil
+				local hint = ((d.dns_hint or {})[key] or {})[tgt]
+				if hint == "" then hint = nil end
+				local tmv = ntv or (tmode and tmin[tgt] or nil)
+				acc[#acc + 1] = { target = tgt,
+					today = tmv,
+					by = sby, hint = hint,
+					total = (sn > 0) and stot or nil,
+					ptr = ptr, service = ptr and M.service_name(ptr) or nil,
+					tmode = tmode or nil,
+					-- 「不在任何封锁名称行」：结构映射里没有它，只能靠 n 分钟出现
+					unnamed = (nr == 0 and amap[tgt] == nil) and true or nil,
+					-- design §4.2：不在名单内的设备独占的目标有 t 行、但名称分钟只算名单内
+					-- 设备 ⇒ 不产生 n(0) 分钟。不标一句，用户会以为是 bug。
+					-- （r6-v2 保留：W262.3/W262.4 钉住这个字段，且不在 testplan §2 允许改动表里）
+					solo = (nr == 0 and (tmv or 0) > 0 and n0 == 0) and true or nil }
+			end
+			-- 全序：今日分钟降序（无记录排最后），同分按目标名升序 —— 与其它表同口径。
+			table.sort(acc, function(a, b)
+				local am, bm = a.today or -1, b.today or -1
+				if am ~= bm then return am > bm end
+				return a.target < b.target
+			end)
+			-- A7（plan §1.3(d)）：差额可见 —— 父行的分钟不一定能全部拆到目标上（升级前的
+			-- n 行没有目标列，采样时也可能没有流量明细）。必须在 TOP 截断**之前**累计，
+			-- 否则折叠掉的条目会让差额消失；tmode 是 t 口径，不计入。
+			local n_today, n_total = 0, 0
+			for _, a in ipairs(acc) do
+				if not a.tmode then
+					n_today = n_today + (a.today or 0)
+					n_total = n_total + (a.total or 0)
+				end
+			end
+			-- R76-B：只渲染前 10 条（今日分钟降序），第 11 条起折叠成一行计数。
+			local TOP = 10
+			local more = 0
+			if #acc > TOP then
+				more = #acc - TOP
+				for _ = #acc, TOP + 1, -1 do acc[_] = nil end
+			end
+			if #acc == 0 then
+				-- V3-3（r6-n2）：一个目标都凑不出、但原始 n 分钟 > 0 ⇒ 仍返回空明细，
+				-- 让页面只渲染差额行（否则这部分分钟在页面上完全不可见、也无解释）。
+				if (raw_today or 0) + (raw_total or 0) > 0 then return empty_subs() end
+				return nil, 0
+			end
+			-- V3-4（r6-n5）：明细全带 ※ ⇒ 差额行要说明「不计入本对照」。
+			local tmode_only = (#acc > 0)
+			if tmode_only then
+				for _, a in ipairs(acc) do if not a.tmode then tmode_only = false; break end end
+			end
+			return { head = { target = "目标", service = "反解主机名",
+				today = "今天", total = "近 30 天", note = "备注" },
+				rows = acc, sum_today = n_today, sum_total = n_total,
+				raw_today = raw_today, raw_total = raw_total,
+				tmode_only = tmode_only or nil,
+				ledger_only = ledger_only or nil }, more
+		end
 		local function unc_row(key)
 			local perday = kdayname[key] or {}
 			local has0 = false
@@ -576,65 +750,14 @@ function M.collect(raw)
 			end
 			-- 明细数据全部来自已有 TSV 行（appmap + diagtgt/diagdaytgt），**不新增任何采样**；
 			-- 「反解主机名」列的值来自 ptr 行（只读 ptrmap，不发起任何 DNS 查询）。
-			local subs, subs_more = nil, 0
-			do
-				local amap = (d.app_map or {})[key] or {}
-				local tmin = {}
-				for _, r in ipairs(d.diag_tgt or {}) do
-					if r.key == key then tmin[r.target] = r.minutes end
-				end
-				local n0 = 0
-				if today then n0 = (perday[today] or {})[0] or 0 end
-				local acc = {}
-				for tgt, anr in pairs(amap) do
-					if (tonumber(anr) or 0) == 0 then
-						local sby, stot, sn = {}, 0, 0
-						for _, day in ipairs(d.days) do
-							local v = ((d.diag_day_tgt or {})[day.date] or {})[key .. "|" .. tgt]
-							if v then sby[day.date] = v; stot = stot + v; sn = sn + 1 end
-						end
-						local tmv = tmin[tgt]
-						-- round79：「反解主机名」列的值只有一条来源 —— `ptr` TSV 行（shell 侧从
-						-- $USAGE_DIR/ptrmap 只读导出，取自 tick 里的 rev_ptr_sweep，页面零 DNS）。
-						-- 阴性/未查都是 `-`，这里一律当没有 ⇒ 模板显示「-」，绝不拿别的字段顶替。
-						local _p = (d.ptr or {})[tgt]
-						local ptr = (_p and _p ~= "" and _p ~= "-") and _p or nil
-						local svc
-						if ptr then svc = M.service_name(ptr) end
-						-- round78：反解线索（L1 PTR + L2 被动 DNS）仍随行下发，只用于 AI 推测的
-						-- 请求内容；它**不是**「这个目标是什么服务」的结论（见 ai.lua 系统提示）。
-						local hint = ((d.dns_hint or {})[key] or {})[tgt]
-						if hint == "" then hint = nil end
-						acc[#acc + 1] = { target = tgt, today = tmv, by = sby,
-							hint = hint,
-							total = (sn > 0) and stot or nil,
-							ptr = ptr,
-							service = svc,
-							-- design §4.2：不在名单内的设备独占的目标有 t 行、但名称分钟只算
-							-- 名单内设备 ⇒ 不产生 n(0) 分钟。不标一句，用户看到「明细有 12
-							-- 分钟、上面只有 3 分钟」会以为是 bug。
-							solo = ((tmv or 0) > 0 and n0 == 0) and true or nil }
-					end
-				end
-				-- 全序：今日分钟降序（无记录排最后），同分按目标名升序 —— 与其它表同口径。
-				table.sort(acc, function(a, b)
-					local am, bm = a.today or -1, b.today or -1
-					if am ~= bm then return am > bm end
-					return a.target < b.target
-				end)
-				-- R76-B：只渲染前 10 条（今日分钟降序），第 11 条起折叠成一行计数。
-				local TOP = 10
-				if #acc > TOP then
-					subs_more = #acc - TOP
-					for _ = #acc, TOP + 1, -1 do acc[_] = nil end
-				end
-				if #acc > 0 then
-					local m1 = kmeta[key]
-					subs = { head = { target = "目标", service = "反解主机名",
-						today = "今天", total = "合计", note = "备注" },
-						keyname = (m1 and m1.name) or "（未知条目）",
-						key = key, device = dr.device, rows = acc }
-				end
+			-- r6-v2：明细统一由 name_subs 生成 —— 未归类行 = name_subs(key, 0)，
+			-- 具名名称行 = name_subs(key, nr)，两边同一套口径，不会互相串号。
+			local subs, subs_more = name_subs(key, 0)
+			if subs then
+				local m1 = kmeta[key]
+				subs.keyname = (m1 and m1.name) or "（未知条目）"
+				subs.key = key
+				subs.device = dr.device
 			end
 			-- 出现条件：有 nr=0 的名称分钟记录（has0），**或** 有 nr=0 目标的每目标分钟
 			-- （subs）。后者必须留着：名单外设备独占的目标永远不会有 n(0) 分钟，
@@ -644,6 +767,15 @@ function M.collect(raw)
 			for _, day in ipairs(d.days) do
 				local v = (perday[day.date] or {})[0]
 				if v then by[day.date] = v; total = total + v; nrec = nrec + 1 end
+			end
+			-- A7/V3-1：差额 = 原始折叠后 n 分钟 − 明细能对上的部分（同源，不用缩放后的 perday）。
+			if subs then
+				local u_today = math.max(0, (subs.raw_today or 0) - (subs.sum_today or 0))
+				local u_total = math.max(0, (subs.raw_total or 0) - (subs.sum_total or 0))
+				if u_today > 0 or u_total > 0 then
+					subs.unknown_today = u_today
+					subs.unknown_total = u_total
+				end
 			end
 			return { kind = "name", device = dr.device, key = key, nr = 0,
 				name = "（未归类）", total = (nrec > 0) and total or nil, by = by,
@@ -689,9 +821,22 @@ function M.collect(raw)
 						local v = (perday[day.date] or {})[nr]
 						if v then by[day.date] = v; total = total + v; nrec = nrec + 1 end
 					end
+					local nsubs, nmore = name_subs(key, nr)
+					-- A7/V3-1：具名名称行同一套口径 —— 差额父行用原始折叠后 n 分钟。
+					if nsubs then
+						local u_today = math.max(0, (nsubs.raw_today or 0) - (nsubs.sum_today or 0))
+						local u_total = math.max(0, (nsubs.raw_total or 0) - (nsubs.sum_total or 0))
+						if u_today > 0 or u_total > 0 then
+							nsubs.unknown_today = u_today
+							nsubs.unknown_total = u_total
+						end
+					end
 					kdrows[#kdrows + 1] = { kind = "name", device = dr.device, key = key,
 						nr = nr, name = nm[nr] or ("名称 #" .. nr),
-						total = (nrec > 0) and total or nil, by = by }
+						total = (nrec > 0) and total or nil, by = by,
+						-- r6-v2：每条封锁名称行都能展开到它名下的目标明细
+						-- （旧数据无 diag_n_tgt ⇒ name_subs 返 nil ⇒ 不可展开，行为同改前）。
+						subs = nsubs, subs_more = nmore }
 				end
 			end
 			-- 具名名称行只在 nmode 为真时出现；未归类行只要有未归类数据就出现

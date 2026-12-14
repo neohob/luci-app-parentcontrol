@@ -56,11 +56,13 @@ end
 --   appname <key> <行序号> <名称>
 --           —— 一个条目里「封锁名称行」的显示名（行序号从 1 起，与 apps 行序/`pc_apps_rows`
 --              一致；名称空的行已由 shell 回退成该行域名首项）。缺行（老 shell）=「无名称维度」。
---   diagntoday  <key> <行序号> <minutes>
+--   diagntoday  <key> <行序号> <minutes> [<target>]
 --           —— D9/D1-v2（第 2 轮）：**今天**该名称行的分钟数。由采样侧「按名称按 tick
 --              记一次」写成（同一 tick 内同一名称只 +1，不再把名下多个目标的分钟相加）。
 --              行序号 0 = 未归类。缺行（老 shell / 升级前的日文件）= 该天名称列显示 `-`。
---   diagdayname <YYYYMMDD> <key> <行序号> <minutes>
+--              第 5 列是 pc-quota-attribution A1 的**赢家目标**（可缺）；同一 (key,nr) 会
+--              因目标不同出现多行 ⇒ 解析侧按 (key,nr) **累加**，目标另存并行表。
+--   diagdayname <YYYYMMDD> <key> <行序号> <minutes> [<target>]
 --           —— 同上口径的历史日分钟（30 天窗口）。缺行同样是 `-`，不是 0。
 function M.parse(raw)
 	local d = {
@@ -72,6 +74,10 @@ function M.parse(raw)
 		app_names = {},
 		-- D9/D1-v2（第 2 轮）：名称维度的分钟（今天 / 历史日），采样侧写的 n 行
 		diag_n_today = {}, diag_day_name = {},
+		-- pc-quota-attribution A1：n 行第 5 列（赢家目标）的并行表
+		--   diag_n_tgt[<key>][<nr>][<target>] = 今天分钟
+		--   diag_day_ntgt[<YYYYMMDD>][<key>][<nr>][<target>] = 该日分钟
+		diag_n_tgt = {}, diag_day_ntgt = {},
 		-- R74-C：目标 → 名称行号（0 = 未归类）与按天×目标的分钟（「（未归类）」明细用）
 		app_map = {}, diag_day_tgt = {},
 		-- round79：<target> → PTR 主机名（只有反解开关打开且该目标已扫过才有键；缺键 = 显示 `-`）
@@ -151,7 +157,16 @@ function M.parse(raw)
 				local ky = f[2]
 				if ky then
 					d.diag_n_today[ky] = d.diag_n_today[ky] or {}
-					d.diag_n_today[ky][num(f[3])] = num(f[4])
+					local nr = num(f[3])
+					-- 5 列后同一 (key,nr) 会有多行（每目标一行）⇒ **累加**，语义仍是「该名称行今天总分钟」。
+					d.diag_n_today[ky][nr] = (d.diag_n_today[ky][nr] or 0) + num(f[4])
+					local tg = f[5]
+					if tg and tg ~= "" then
+						d.diag_n_tgt[ky] = d.diag_n_tgt[ky] or {}
+						local bt = d.diag_n_tgt[ky][nr]
+						if not bt then bt = {}; d.diag_n_tgt[ky][nr] = bt end
+						bt[tg] = (bt[tg] or 0) + num(f[4])
+					end
 				end
 			elseif k == "diagdayname" then
 				local ky = f[3]
@@ -160,7 +175,17 @@ function M.parse(raw)
 					d.diag_day_name[dt] = d.diag_day_name[dt] or {}
 					local per = d.diag_day_name[dt][ky]
 					if not per then per = {}; d.diag_day_name[dt][ky] = per end
-					per[num(f[4])] = num(f[5])
+					local nr = num(f[4])
+					per[nr] = (per[nr] or 0) + num(f[5])
+					local tg = f[6]
+					if tg and tg ~= "" then
+						d.diag_day_ntgt[dt] = d.diag_day_ntgt[dt] or {}
+						local bk = d.diag_day_ntgt[dt][ky]
+						if not bk then bk = {}; d.diag_day_ntgt[dt][ky] = bk end
+						local bt = bk[nr]
+						if not bt then bt = {}; bk[nr] = bt end
+						bt[tg] = (bt[tg] or 0) + num(f[5])
+					end
 				end
 			elseif k == "appmap" then
 				-- R74-C：<key> <行序号> <target> ⇒ d.app_map[key][target] = nr

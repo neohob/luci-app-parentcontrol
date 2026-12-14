@@ -290,7 +290,7 @@
 				<% for _, day in ipairs(d.days) do %>
 				<th title="<%=pcdata(day.date_iso)%>"><%=pcdata(day.label)%></th>
 				<% end %>
-				<th><%=T("合计")%></th>
+				<th><%=T("合计")%> <span class="muted" style="font-weight:normal;font-size:11px"><%=T("近 30 天")%></span></th>
 			</tr>
 			<% local _dev = 0 %>
 			<% for _, r in ipairs(d.dev_key_day_rows) do %>
@@ -298,7 +298,7 @@
 			<tr class="pc-matrix-dev<%= r.expandable and '' or ' pc-matrix-leaf' %>"
 				<%= r.expandable and ('data-pc-dev="' .. _dev .. '"') or '' %>
 				<% if r.expandable then %>onclick="pcMatrixToggle(this)" title="<%=pcdata(T("点击展开/收起明细"))%>"<% end %>>
-				<td><span class="pc-matrix-caret"><%= r.expandable and '▸' or '' %></span><%=pcdata(r.device)%><% if r.nkey > 1 then %> <span class="muted">（<%=r.nkey%> 个条目）</span><% elseif r.nname > 0 then %> <span class="muted">（<%=pcdata(r.only.name)%> · <%=r.nname%> 个名称）</span><% elseif r.only then %> <span class="muted">（<%=pcdata(r.only.name)%>）</span><% if r.only.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %><% end %></td>
+				<td><span class="pc-matrix-caret"><%= r.expandable and '▸' or '' %></span><%=pcdata(r.device)%><% if r.nkey > 1 then %> <span class="muted">（<%=r.nkey%> 个条目）</span><% elseif r.nname > 0 then %> <span class="muted">（<%=pcdata(r.only.name)%> · <%=r.nname%> 个名称）</span><% elseif r.only then %> <span class="muted">（<%=pcdata(r.only.name)%>）</span><% if r.only.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %><% end %><% local _td = d.days[1] and d.days[1].date %><% if _td and r.by[_td] then %> <span class="muted">· <%=T("今天")%> <%=pcdata(r.by[_td])%> <%=T("分")%></span><% end %></td>
 				<% for _, day in ipairs(d.days) do local v = r.by[day.date] %>
 				<td><%=v and v or "-"%></td>
 				<% end %>
@@ -312,10 +312,13 @@
 			     行尾，后面几行会变成代码（实测报 syntax error near '▸'）。
 			     注意二：HTML 注释正文里绝不能出现模板开标签那三个字符（尖括号+百分号+起始符）：
 			     解析器不认 HTML 注释边界，会把它当代码块，其中的行注释会吞掉后面的 end（实测 500）。 -->
-			<% local _sid = nil %>
-			<% if r.kind == "name" and r.nr == 0 and r.subs then _sid = "pcsub" .. _dev .. "_" .. tostring(r.key) end %>
+			<% local _sid, _inf = nil, nil %>
+			<% if r.kind == "name" and r.subs then %>
+			<%   _sid = "pcsub" .. _dev .. "_" .. tostring(r.key) .. "_" .. tostring(r.nr) %>
+			<%   if r.nr == 0 then _inf = true end %>
+			<% end %>
 			<tr class="pc-matrix-<%= (r.kind == "name") and 'name' or 'key' %>" data-pc-owner="<%=_dev%>"<% if _sid then %> data-pc-sub="<%=pcdata(_sid)%>" data-pc-sub-open="0" onclick="pcSubToggle(this)" title="<%=pcdata(T("点击展开/收起明细"))%>"<% end %> style="display:none">
-				<td><% if _sid then %><span class="pc-sub-caret">▸</span> <% end %><%=pcdata(r.name)%><% if _sid then %> <button type="button" class="btn cbi-button cbi-button-small" onclick="event.stopPropagation(); pcInferAll(this)" data-pc-key="<%=pcdata(r.key)%>"><%=T("推测本行目标")%></button><span class="muted" data-pc-msg="<%=pcdata(r.key)%>"></span><% end %><% if r.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %></td>
+				<td><% if _sid then %><span class="pc-sub-caret">▸</span> <% end %><%=pcdata(r.name)%><% if _inf then %> <button type="button" class="btn cbi-button cbi-button-small" onclick="event.stopPropagation(); pcInferAll(this)" data-pc-key="<%=pcdata(r.key)%>"><%=T("推测本行目标")%></button><span class="muted" data-pc-msg="<%=pcdata(r.key)%>"></span><% end %><% if r.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %></td>
 				<% for _, day in ipairs(d.days) do local v = r.by[day.date] %>
 				<td><%=v and v or "-"%></td>
 				<% end %>
@@ -332,19 +335,23 @@
 			     data-pc-name 只在真的有域名时才预填 —— 绝不把代号当名称。
 			     字符串一律 pcdata()；裸输出的只有整数 s.total / r.subs_more（W207④ 白名单同口径）。 -->
 			<% if _sid then %>
+			<% if #r.subs.rows > 0 then %>
 			<!-- round79 R3/R4：明细行没有独立表头（它们挂在矩阵同一张表里、跟着设备行展开），
 			     所以用一行随组显示的表头把列名说清楚 —— 否则用户看到一列域名不知道那是什么。
 			     这一行和其它明细行一样默认 display:none，跟着展开一起出现。 -->
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-row="<%=pcdata("_head")%>" style="display:none">
 				<td colspan="<%=#d.days + 2%>" class="muted"><b><%=T("反解主机名")%></b>
-					<span style="font-size:11px"><%=T("（下面每一行是该条目下一个未归类目标的每日分钟；主机名来自 PTR 反解缓存，没有反解时显示「-」）")%></span></td>
+					<span style="font-size:11px"><%=T("（下面每一行是该名称下某个目标的每日额度分钟；没有额度分钟记录的目标在未归类行里会退回「每目标活跃分钟」并带 ※，两种口径不可相加。主机名来自 PTR 反解缓存，没有反解时显示「-」）")%></span></td>
 			</tr>
 			<% for _, s in ipairs(r.subs.rows) do %>
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-key="<%=pcdata(r.key)%>" data-pc-row="<%=pcdata(s.target)%>" style="display:none">
 				<td><% if s.ptr and s.ptr ~= "-" then %><b><%=pcdata(s.ptr)%></b><% else %>-<% end %> <span class="muted" style="font-size:11px"><%=pcdata(s.target)%></span>
+					<% if s.unnamed then %><span class="muted" style="font-size:11px"><%=T("（不在任何封锁名称行）")%></span> <% end %><% if s.tmode then %><span class="muted" style="font-size:11px"><%=T("（※仅目标活跃分钟）")%></span> <% end %>
 					<span class="muted" data-pc-infer="1"></span>
+					<% if r.nr == 0 then %>
 					<button type="button" class="btn cbi-button cbi-button-small" onclick="pcApplyOne(this)"
 						data-pc-key="<%=pcdata(r.key)%>" data-pc-target="<%=pcdata(s.target)%>" data-pc-name="<%=pcdata(s.service or "")%>"><%=T("归入条目")%></button><span class="muted" data-pc-apply="1"></span>
+					<% end %>
 				</td>
 				<% for _, day in ipairs(d.days) do local v = s.by[day.date] %>
 				<td><%=v and v or "-"%></td>
@@ -352,11 +359,28 @@
 				<td><%=s.total or "-"%></td>
 			</tr>
 			<% end %>
+			<% end %>
 			<% if r.subs_more and r.subs_more > 0 then %>
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" style="display:none">
 				<td colspan="<%=#d.days + 2%>" class="muted"><%=T("还有")%> <%=r.subs_more%> <%=T("条未显示（按今日分钟降序只列前 10 条）。")%></td>
 			</tr>
 			<% end %>
+			<!-- A7（plan §1.4(h)）：差额行 —— 父行分钟里没有目标信息的那部分（升级前的记录不带
+			     目标，或采样时没有流量明细）。只裸输出两个整数，W207④ 白名单不变。 -->
+			<% local _u = r.subs and r.subs.unknown_today or nil %>
+			<% local _ut = r.subs and r.subs.unknown_total or nil %>
+			<% if (_u or 0) > 0 or (_ut or 0) > 0 then %>
+			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-unknown="1" style="display:none">
+				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("另有")%> <b><%=_u or 0%></b> <%=T("分（今天）/")%> <b><%=_ut or 0%></b> <%=T("分（近 30 天）")%><% if r.subs and r.subs.ledger_only then %><%=T("这些分钟只有台账汇总、没有可归属的逐分钟目标明细 —— 可能是采样时没能把流量归到具体目标，也可能是该天只有汇总记录；因此无法追溯到具体目标。")%><% else %><%=T("没有任何目标信息 —— 升级前的记录不带目标，或采样时没有流量明细，无法追溯到具体目标。")%><% end %><% if r.subs and r.subs.tmode_only then %><%=T("（本行明细均为 ※ 目标活跃分钟，不计入本对照）")%><% end %></td>
+			</tr>
+			<% end %>
+			<!-- pc-quota-attribution C2（r6-v2）：口径脚注 —— 「今天」列是额度分钟（每 tick 记一次，
+			     全设备合计），「合计」列是最近 30 天；同一分钟多目标都有流量时只记给流量最大的那个。
+			     带 ※ 的行是「每目标活跃分钟」，同一分钟多目标各记一次，因此不可与额度分钟相加。
+			     这里只写 T() 文案，不裸输出任何数据（W207④ 白名单不变）。 -->
+			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" style="display:none">
+				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("今天列 = 额度分钟（每 tick 记一次，全设备合计）；合计列 = 最近 30 天。同一分钟多个目标都有流量时只记给流量最大的那个；带 ※ 的行是「每目标活跃分钟」，同一分钟多目标各记一次，因此不可与额度分钟相加。")%><% if d.name_scaled then %><%=T("（本页个别行的合计已按台账等比缩放：本机名称记录与台账不一致时，明细之和可能不等于该行合计）")%><% end %></td>
+			</tr>
 			<!-- R77-E2（round77）：填域名比填网段准的引导 —— 域名会解析到它当前所有的 CDN 地址，
 			     网段只覆盖这一个。摘要行同属一级开关（同一 data-pc-subowner），默认收起。 -->
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" style="display:none">
@@ -368,7 +392,7 @@
 		</table>
 	</div>
 	<div class="muted" style="margin-top:6px">
-		<%=T("每格是该设备当天的额度分钟；展开后的名称行是同一笔额度按你指定的封锁名称做的分类（小红书 / 我的世界 / … / 未归类）。「-」= 该格没有可用记录。日期列从左到右是今天往前推 30 天；上方柱状图仍是左旧右新。可横向滚动。")%>
+		<%=T("每格是该设备当天的额度分钟；展开后的名称行是同一笔额度按你指定的封锁名称做的分类（小红书 / 我的世界 / … / 未归类）。「-」= 该格没有可用记录。日期列从左到右是今天往前推 30 天；上方柱状图仍是左旧右新。可横向滚动。")%><%=T("右侧「合计」列是最近 30 天的合计（不是今天）；设备名后的「· 今天 N 分」是该设备今天的额度分钟。")%>
 		<br/><%=T("多条目设备点行可展开各条目；只有 1 个条目的设备直接在行内标出条目名。条目写有多行「封锁名称」时，展开的是名称行。")%>
 		<br/><%=T("名称行与设备行是同一套额度：设备（或条目）每记 1 分钟额度，就归到能唯一对应的封锁名称（优先用路由器 DNS 解析到的域名→IP；同一 IP 在归属窗口内对应多个名称则进未归类，不猜）；归不到的记入「（未归类）」。各名称（含未归类）加起来等于该条目当天的额度分钟。")%>
 		<br/><%=T("目标明细的「反解主机名」列是反向解析（PTR）缓存里已经有的域名：有就显示域名，没有就显示「-」。它只是线索 —— 一个网段常被多个应用共用，反解出来的域名不等于「这个目标就是那个服务」。反解由定时任务在后台做，本页不发起任何 DNS 查询。")%>
