@@ -59,6 +59,9 @@
 
 <div class="cbi-map">
 <div class="pc-dash">
+	<% if (d.incomplete_count or 0) > 0 then %>
+	<div class="pc-badge bad" style="margin:4px 0"><%=T("诊断/证据记录不完整（容量溢出或写入失败）：")%><%=pcdata(tostring(d.incomplete_count))%> <%=T("条")%> · <%=pcdata(tostring(d.incomplete_reason or "incomplete"))%> <%=T("额度仍已记账，目标明细可能不完整。")%></div>
+	<% end %>
 	<% if d.invariant_drift then %>
 	<div class="pc-badge bad" style="margin:4px 0"><%=T("统计台账校验失败（D12 不变式失配）：本页数字可能不可信，请把本行内容反馈给开发者。")%> <%=pcdata(d.invariant_drift)%></div>
 	<% end %>
@@ -70,6 +73,23 @@
 		<span class="muted">·</span>
 		<%=T("现在")%> <b><%=pcdata(m.now or "-")%></b>
 	</div>
+	<div class="pc-kv">
+		<% if d.include_disabled then %>
+			<%=T("当前视图：包含已停用/已删除条目")%> · <a href="?include_disabled=0"><%=T("恢复默认：排除已停用")%></a>
+		<% else %>
+			<%=T("已排除停用/删除条目：")%> <b><%=d.excluded_n or 0%></b> <%=T("条")%> / <b><%=d.excluded_minutes or 0%></b> <%=T("分钟")%>
+			· <a href="?include_disabled=1"><%=T("包含已停用条目")%></a>
+		<% end %>
+	</div>
+	<% if (d.unallocated_total or 0) > 0 then %>
+	<div class="pc-kv pc-unallocated">
+		<b><%=T("身份未确认的历史：")%><%=d.unallocated_total%> <%=T("分钟")%></b>
+		<span class="muted">·</span>
+		<%=T("未分配（旧记录无法确认所属条目/设备，不归入任何设备合计；已计入全部历史总数与占比分母）")%>
+		<span class="muted">·</span>
+		<%=T("占")%> <%=d.unallocated_share or 0%>%
+	</div>
+	<% end %>
 
 	<h3><%=T("今天：额度使用情况")%></h3>
 	<% if #d.units == 0 then %>
@@ -264,7 +284,7 @@
 		</table>
 		<div class="muted" style="margin-top:6px">
 			<%=T("条目按设备分组展示；条目即「要封锁的名称」（按其域名/IP 计时）。")%>
-			<br/><%=T("只统计已启用的条目；未启用的条目（含历史用量）不出现在本表，也不计入本表的合计与占比。顶部「总计」仍含全部条目。")%>
+			<br/><%=T("默认 F 集合只统计已启用条目；顶部总计、趋势、按设备/条目表与占比使用同一分母。主动选择「包含已停用条目」后整个视图切换为包含后的新 F。")%>
 		</div>
 		<% end %>
 		<% if #d.dev_rows > 0 then %>
@@ -318,7 +338,7 @@
 			<%   if r.nr == 0 then _inf = true end %>
 			<% end %>
 			<tr class="pc-matrix-<%= (r.kind == "name") and 'name' or 'key' %>" data-pc-owner="<%=_dev%>"<% if _sid then %> data-pc-sub="<%=pcdata(_sid)%>" data-pc-sub-open="0" onclick="pcSubToggle(this)" title="<%=pcdata(T("点击展开/收起明细"))%>"<% end %> style="display:none">
-				<td><% if _sid then %><span class="pc-sub-caret">▸</span> <% end %><%=pcdata(r.name)%><% if _inf then %> <button type="button" class="btn cbi-button cbi-button-small" onclick="event.stopPropagation(); pcInferAll(this)" data-pc-key="<%=pcdata(r.key)%>"><%=T("推测本行目标")%></button><span class="muted" data-pc-msg="<%=pcdata(r.key)%>"></span><% end %><% if r.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %></td>
+				<td><% if _sid then %><span class="pc-sub-caret">▸</span> <% end %><%=pcdata(r.name)%><% if r.stale then %> <span class="muted"><%=pcdata(T("（已停用或已删除）"))%></span><% end %></td>
 				<% for _, day in ipairs(d.days) do local v = r.by[day.date] %>
 				<td><%=v and v or "-"%></td>
 				<% end %>
@@ -347,7 +367,7 @@
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-key="<%=pcdata(r.key)%>" data-pc-row="<%=pcdata(s.target)%>" style="display:none">
 				<td><% if s.ptr and s.ptr ~= "-" then %><b><%=pcdata(s.ptr)%></b><% else %>-<% end %> <span class="muted" style="font-size:11px"><%=pcdata(s.target)%></span>
 					<% if s.unnamed then %><span class="muted" style="font-size:11px"><%=T("（不在任何封锁名称行）")%></span> <% end %><% if s.tmode then %><span class="muted" style="font-size:11px"><%=T("（※仅目标活跃分钟）")%></span> <% end %>
-					<span class="muted" data-pc-infer="1"></span>
+					<span class="muted" style="font-size:11px" data-pc-evidence="1"><% if s.evidence then %><%=T("（实际命中证据）")%><% end %></span>
 					<% if r.nr == 0 then %>
 					<button type="button" class="btn cbi-button cbi-button-small" onclick="pcApplyOne(this)"
 						data-pc-key="<%=pcdata(r.key)%>" data-pc-target="<%=pcdata(s.target)%>" data-pc-name="<%=pcdata(s.service or "")%>"><%=T("归入条目")%></button><span class="muted" data-pc-apply="1"></span>
@@ -371,15 +391,15 @@
 			<% local _ut = r.subs and r.subs.unknown_total or nil %>
 			<% if (_u or 0) > 0 or (_ut or 0) > 0 then %>
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" data-pc-unknown="1" style="display:none">
-				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("另有")%> <b><%=_u or 0%></b> <%=T("分（今天）/")%> <b><%=_ut or 0%></b> <%=T("分（近 30 天）")%><% if r.subs and r.subs.ledger_only then %><%=T("这些分钟只有台账汇总、没有可归属的逐分钟目标明细 —— 可能是采样时没能把流量归到具体目标，也可能是该天只有汇总记录；因此无法追溯到具体目标。")%><% else %><%=T("没有任何目标信息 —— 升级前的记录不带目标，或采样时没有流量明细，无法追溯到具体目标。")%><% end %><% if r.subs and r.subs.tmode_only then %><%=T("（本行明细均为 ※ 目标活跃分钟，不计入本对照）")%><% end %></td>
+				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("另有")%> <b><%=_u or 0%></b> <%=T("分（今天）/")%> <b><%=_ut or 0%></b> <%=T("分（近 30 天）")%><% if r.subs and r.subs.ledger_only then %><%=T("这些分钟只有台账汇总、没有可归属的逐分钟目标明细 —— 可能是采样时没能把流量归到具体目标，也可能是该天只有汇总记录；因此无法追溯到具体目标。")%><% else %><%=T("目标记录缺失 —— 这些分钟没有任何可归属的目标记录（升级前的记录不带目标，或采样时没有流量明细），因此无法追溯到具体目标。")%><% end %><% if r.subs and r.subs.tmode_only then %><%=T("（本行明细均为 ※ 目标活跃分钟，不计入本对照）")%><% end %></td>
 			</tr>
 			<% end %>
 			<!-- pc-quota-attribution C2（r6-v2）：口径脚注 —— 「今天」列是额度分钟（每 tick 记一次，
-			     全设备合计），「合计」列是最近 30 天；同一分钟多目标都有流量时只记给流量最大的那个。
+			     全设备合计），「合计」列是最近 30 天；多目标同分钟按实际命中证据各记一次。
 			     带 ※ 的行是「每目标活跃分钟」，同一分钟多目标各记一次，因此不可与额度分钟相加。
 			     这里只写 T() 文案，不裸输出任何数据（W207④ 白名单不变）。 -->
 			<tr class="pc-matrix-sub" data-pc-owner="<%=_dev%>" data-pc-subowner="<%=pcdata(_sid)%>" style="display:none">
-				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("今天列 = 额度分钟（每 tick 记一次，全设备合计）；合计列 = 最近 30 天。同一分钟多个目标都有流量时只记给流量最大的那个；带 ※ 的行是「每目标活跃分钟」，同一分钟多目标各记一次，因此不可与额度分钟相加。")%><% if d.name_scaled then %><%=T("（本页个别行的合计已按台账等比缩放：本机名称记录与台账不一致时，明细之和可能不等于该行合计）")%><% end %></td>
+				<td colspan="<%=#d.days + 2%>" class="muted" style="font-size:11px"><%=T("今天列 = 实际记账的命中证据分钟；合计列 = 最近 30 天。带 ※ 的行是仅目标活跃分钟，不参与实际命中证据合计。")%></td>
 			</tr>
 			<!-- R77-E2（round77）：填域名比填网段准的引导 —— 域名会解析到它当前所有的 CDN 地址，
 			     网段只覆盖这一个。摘要行同属一级开关（同一 data-pc-subowner），默认收起。 -->
@@ -394,11 +414,11 @@
 	<div class="muted" style="margin-top:6px">
 		<%=T("每格是该设备当天的额度分钟；展开后的名称行是同一笔额度按你指定的封锁名称做的分类（小红书 / 我的世界 / … / 未归类）。「-」= 该格没有可用记录。日期列从左到右是今天往前推 30 天；上方柱状图仍是左旧右新。可横向滚动。")%><%=T("右侧「合计」列是最近 30 天的合计（不是今天）；设备名后的「· 今天 N 分」是该设备今天的额度分钟。")%>
 		<br/><%=T("多条目设备点行可展开各条目；只有 1 个条目的设备直接在行内标出条目名。条目写有多行「封锁名称」时，展开的是名称行。")%>
-		<br/><%=T("名称行与设备行是同一套额度：设备（或条目）每记 1 分钟额度，就归到能唯一对应的封锁名称（优先用路由器 DNS 解析到的域名→IP；同一 IP 在归属窗口内对应多个名称则进未归类，不猜）；归不到的记入「（未归类）」。各名称（含未归类）加起来等于该条目当天的额度分钟。")%>
+		<br/><%=T("名称行与设备行是同一套额度：设备（或条目）每记 1 分钟额度，就归到能唯一对应的封锁名称（优先用路由器 DNS 解析到的域名→IP；同一 IP 在归属窗口内对应多个名称则进未归类，不猜）；归不到的记入「（未归类）」。单名称命中时各名称（含未归类）加起来等于该条目当天的额度分钟；同一分钟多个名称各有实际命中证据时各记 1，不再按台账等比缩放伪造守恒。统计只在同一台设备内归约，不会把别的设备算进来。")%>
 		<br/><%=T("目标明细的「反解主机名」列是反向解析（PTR）缓存里已经有的域名：有就显示域名，没有就显示「-」。它只是线索 —— 一个网段常被多个应用共用，反解出来的域名不等于「这个目标就是那个服务」。反解由定时任务在后台做，本页不发起任何 DNS 查询。")%>
-		<br/><%=T("「（未归类）」用来发现「是不是该给这个目标补一条封锁名称」。点开能看到每个目标今天／合计各多少分钟，按今日分钟降序只列前 10 条，其余折叠成「还有 N 条未显示」。")%>
-		<br/><%=T("「推测本行目标」会把该条目未归类目标的公网网段与反解线索发给 AI，不会发 MAC、主机名、内网 IP 或设备名；结果仅供参考。「归入条目」会把该目标写进这条目：已有同名封锁名称就追加到该行域名列表，没有就新增一行「名称|目标」。改完会自动重建规则，约 15–30 秒后回到本页可见。")%>
-		<br/><%=T("若历史名称记录与当天额度对不上，会按比例缩放到当天额度再显示，保证各名称（含未归类）加起来等于设备／条目那天的额度。")%>
+		<br/><%=T("「（未归类）」用来发现「是不是该给这个目标补一条封锁名称」。点开能看到每个目标今天／合计各多少分钟，按今日分钟降序只列前 10 条，其余折叠成「还有 N 条未显示」。仍看不到明细的唯一情形是该规则当天只有台账汇总、没有任何名称／目标记录（旧数据如实显示「-」，不回填也不缩放）。")%>
+		<br/><%=T("「归入条目」会把该目标写进这条目：已有同名封锁名称就追加到该行域名列表，没有就新增一行「名称|目标」。改完会自动重建规则，约 15–30 秒后回到本页可见。")%>
+		<br/><%=T("若历史名称记录与当天额度对不上，本页会如实显示原样数字（各名称之和可能大于或小于额度），不按比例缩放伪造守恒；旧数据没有名称记录时显示「-」，不回填也不缩放。")%>
 	</div>
 	<% end %>
 
@@ -451,13 +471,10 @@
 </div>
 <script src="<%=resource%>/parentcontrol/pc-ui.js?v=<%=require("luci.model.cbi.parentcontrol.pkgver").get()%>"></script>
 
-<!-- round75：未归类目标的「推测 / 归入」。只在用户点按钮时才发请求（页面加载不发）。
-     POST 一律带 CSRF token；推测结果只写进 data-pc-infer 的展示位，不参与统计口径。 -->
+<!-- round75：未归类目标「归入」。只在用户点按钮时才发请求（页面加载不发），POST 带 CSRF token。 -->
 <script type="text/javascript">
 //<![CDATA[
-	var pcInferUrl = '<%=url("admin/control/parentcontrol/unclassified_infer")%>';
 	var pcApplyUrl = '<%=url("admin/control/parentcontrol/unclassified_apply")%>';
-	var pcStatusUrl = '<%=url("admin/control/parentcontrol/unclassified_infer_status")%>';
 	var pcTok = '<%=token%>';
 
 	function pcInferMsg(el, text, ok) {
@@ -465,156 +482,6 @@
 		el.style.color = ok ? 'green' : 'red';
 		el.textContent = text;
 	}
-
-	// R76-C（round76）：明细行搬进矩阵后没有「每条目一张独立表」了 —— 按 key 直接在
-	// 矩阵里找该条目的目标明细行（tr[data-pc-row][data-pc-key]），消息位是未归类行上的
-	// [data-pc-msg="<key>"]。
-	function pcInferRows(key) {
-		return document.querySelectorAll('tr[data-pc-row][data-pc-key="' + key + '"]');
-	}
-
-	// 请求期间把这些按钮置 disabled，避免连点并发多次 AI 请求（每次请求都烧额度）。
-	// 回调（成功 / 失败 / 异常）一律恢复。
-	function pcBusySet(key, on) {
-		var btns = document.querySelectorAll('button[data-pc-key]');
-		for (var i = 0; i < btns.length; i++) {
-			if (btns[i].getAttribute('data-pc-key') !== key) continue;
-			if (on) {
-				btns[i].setAttribute('disabled', 'disabled');
-			} else {
-				btns[i].removeAttribute('disabled');
-			}
-		}
-	}
-
-	// R77-F（round77b）：推测改成**后台流式任务** + 轮询。
-	// 为什么不再同步等：真机实测模型 37 秒 / 54 秒才出结果，同步请求要么被 uhttpd 掐断、
-	// 要么被「总时长超时」判死，表现为假失败。流式之后「流结束」才是结束信号，
-	// 所以这里只发一次「起任务」，然后每秒查一次状态；状态里带 elapsed/chunks 让用户
-	// 看到它真的在动（而不是一个静止的「正在推测…」）。
-	var pcPollTimer = {};
-
-	function pcInferShow(key, res) {
-		var rows = pcInferRows(key);
-		var items = (res && res.items) || [];
-		var n = 0;
-		for (var i = 0; i < items.length; i++) {
-			var it = items[i];
-			for (var j = 0; j < rows.length; j++) {
-				if (rows[j].getAttribute('data-pc-row') !== it.prefix) continue;
-				var span = rows[j].querySelector('[data-pc-infer]');
-				var conf = (it.confidence === 'mid') ? '<%=translate("较可信")%>' : '<%=translate("低置信")%>';
-				if (span) {
-					/* R77-B2（round77b）：模型这次允许「只给 note、不给 name」（典型是 CDN /
-					   云厂商网段，编不出应用名）。旧代码只渲染 it.name ⇒ 页面上出现
-					   「低置信 · 推测：」加一片空白。这里三态渲染：有 name 印 name；
-					   没 name 但有 note 印 note（并标明「无法判断具体应用」）；
-					   两者都没有就不写（保持空 span，归入按钮也不会被填值）。 */
-					if (it.name) {
-						span.textContent = conf + ' · <%=translate("推测")%>：' + it.name;
-					} else if (it.note) {
-						span.textContent = conf + ' · ' + it.note;
-					} else {
-						span.textContent = '';
-					}
-				}
-				var b2 = rows[j].querySelectorAll('button[data-pc-target]');
-				for (var k = 0; k < b2.length; k++) {
-					if (b2[k].getAttribute('onclick') === 'pcApplyOne(this)') {
-						/* 只在有真实名称时预填：note 是说明文字，不是封锁名称。 */
-						if (it.name) {
-							b2[k].setAttribute('data-pc-name', it.name);
-						} else {
-							/* 只清掉名称，**不禁用**按钮：pcApplyOne 在没有名称时会给出提示，
-							   禁用就把这条提示也堵死了（用户只能干瞪眼）。安全性由 pcApplyOne
-							   的名称守卫保证 —— 空名称不会写进 uci。 */
-							b2[k].removeAttribute('data-pc-name');
-						}
-					}
-				}
-				n++;
-			}
-		}
-		return n;
-	}
-
-	function pcPollStop(key) {
-		if (pcPollTimer[key]) {
-			clearTimeout(pcPollTimer[key]);
-			pcPollTimer[key] = null;
-		}
-	}
-
-	function pcPoll(key, msg) {
-		pcGet(pcStatusUrl + '?key=' + encodeURIComponent(key), function (x, res) {
-			if (!res) {
-				pcBusySet(key, false);
-				pcInferMsg(msg, '<%=translate("读取推测状态失败")%>', false);
-				return;
-			}
-			if (res.state === 'running') {
-				var el = (res.elapsed || 0);
-				var ck = (res.chunks || 0);
-				pcInferMsg(msg, ck > 0
-					? ('<%=translate("模型正在输出…")%> ' + el + ' <%=translate("秒，已收到")%> ' + ck + ' <%=translate("块")%>')
-					: ('<%=translate("等待模型响应…")%> ' + el + ' <%=translate("秒（模型慢时会久一点，流式结束后才出结果）")%>'), true);
-				pcPollTimer[key] = setTimeout(function () { pcPoll(key, msg); }, 1000);
-				return;
-			}
-			pcBusySet(key, false);
-			if (res.state === 'done') {
-				var n = pcInferShow(key, res);
-				pcInferMsg(msg, n > 0
-					? ('<%=translate("推测到")%> ' + n + ' <%=translate("项（仅供参考，不参与统计）")%>')
-					: '<%=translate("没有推测出可信结果（不确定时不编）")%>', n > 0);
-			} else {
-				pcInferMsg(msg, res.error || '<%=translate("推测失败")%>', false);
-			}
-		});
-	}
-
-	function pcInferRun(key) {
-		var msg = document.querySelector('[data-pc-msg="' + key + '"]');
-		var rows = pcInferRows(key);
-		if (!rows.length) return;
-		pcPollStop(key);
-		pcBusySet(key, true);
-		pcInferMsg(msg, '<%=translate("正在推测…")%>', true);
-		pcPost(pcInferUrl, { key: key, token: pcTok }, function (x, res) {
-			if (!res || !res.ok) {
-				pcBusySet(key, false);
-				pcInferMsg(msg, (res && res.error) || '<%=translate("推测失败")%>', false);
-				return;
-			}
-			/* 没有可发的东西（未归类目标全是私网或没有可用线索）⇒ 后端直接给 done，不发任何请求。 */
-			if (res.state === 'done') {
-				pcBusySet(key, false);
-				var n0 = pcInferShow(key, res);
-				pcInferMsg(msg, n0 > 0
-					? ('<%=translate("推测到")%> ' + n0 + ' <%=translate("项（仅供参考，不参与统计）")%>')
-					: '<%=translate("没有推测出可信结果（不确定时不编）")%>', n0 > 0);
-				return;
-			}
-			/* 本机没有 curl ⇒ 后端降级成同步，结果已经在这一条响应里。 */
-			if (res.degraded) {
-				pcBusySet(key, false);
-				var n1 = pcInferShow(key, res);
-				pcInferMsg(msg, n1 > 0
-					? ('<%=translate("推测到")%> ' + n1 + ' <%=translate("项（仅供参考，不参与统计）")%>')
-					: '<%=translate("没有推测出可信结果（不确定时不编）")%>', n1 > 0);
-				return;
-			}
-			pcPoll(key, msg);
-		}, function () {
-			pcBusySet(key, false);
-			pcInferMsg(msg, '<%=translate("请求失败，请检查 AI 设置")%>', false);
-		});
-	}
-
-	function pcInferAll(btn) {
-		pcInferRun(btn.getAttribute('data-pc-key'));
-	}
-
 	// R76-B（round76）：「（未归类）」行是二级开关 —— 点行本身展开/收起它的目标明细。
 	// 明细行统一带 data-pc-subowner=<同一 id>；设备级展开（pcMatrixToggle）会把所有
 	// data-pc-owner 行置 display，所以这里再包一层：设备收起后，按各未归类行的开合状态
@@ -676,7 +543,7 @@
 		var row = btn.parentNode.parentNode;
 		var out = row ? row.querySelector('[data-pc-apply]') : null;
 		if (!name) {
-			pcInferMsg(out, '<%=translate("这个目标还没有反解出域名，请先点「推测本行目标」看看能不能归入")%>', false);
+			pcInferMsg(out, '<%=translate("这个目标还没有反解出域名，没有可填入的封锁名称")%>', false);
 			return;
 		}
 		pcInferMsg(out, '<%=translate("正在归入…")%>', true);

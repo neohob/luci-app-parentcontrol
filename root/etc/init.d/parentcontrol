@@ -1,15 +1,12 @@
 #!/bin/sh /etc/rc.common
 # 本插件新增：每日额度 / 平日-节假日双档案 / 共享额度池 / 节假日数据
 # 设计说明见 README；纯逻辑（日子判定、额度、用量）在 /usr/lib/parentcontrol/common.sh
-
 DIR="$(cd "$(dirname "$0")" && pwd)"
 START=98
-
 # “今天 / 重置点 / 额度”一律按北京时间（UTC+8）计算，与路由器系统时区无关。
 # 用 POSIX TZ 字串，不依赖 zoneinfo 文件。
 TZ=UTC-8
 export TZ
-
 PC_CONF=parentcontrol
 CONFIG=$PC_CONF
 LOG_FILE=${LOG_FILE:-/tmp/log/$CONFIG.log}
@@ -17,7 +14,6 @@ LOCK=${LOCK:-/tmp/lock/${CONFIG}.lock}
 TICK_LOCK=${TICK_LOCK:-/tmp/lock/${CONFIG}.tick}
 ipt=$(command -v iptables-legacy || command -v iptables)
 ipt6=$(command -v ip6tables-legacy || command -v ip6tables)
-
 # 统一后只剩三条链（都在 mangle PREROUTING，顺序 TAGQ → TAGA → TAGD）：
 #   TAGQ 额度/时段封锁、TAGA 用量计数、TAGD 诊断明细（只计数、不改道）。
 #   老版本的 PARENTCONTROL_TIME/PROTOCOL/WEBURL/IP
@@ -40,8 +36,8 @@ DHCP_LEASES=${DHCP_LEASES:-/tmp/dhcp.leases}
 TAB=$(printf '\t')   # 诊断文件的字段分隔符（c 行含主机名，不能用空格）
 CRON_TAG="#pc_tick"
 CRON_TAG_IP="#pc_ip_refresh"
-
 . "${PC_LIB:-/usr/lib/parentcontrol/common.sh}"
+PC_LIB_DIR=${PC_LIB_DIR:-$(dirname "${PC_LIB:-/usr/lib/parentcontrol/common.sh}")}
 
 EXTRA_COMMANDS="tick refresh_ip refresh_holiday stats_tsv reset_quota ai_http ai_stream_start ai_stream_state hosts_tsv ensure dns_watch traffic traffic_tsv"
 EXTRA_HELP="
@@ -916,25 +912,58 @@ qwin_now_out() { # $1=module $2=idx $3=school|holiday
 	[ "$_now" -lt "$1" ] || [ "$_now" -gt "$2" ]
 }
 
+# 政策判定的**唯一来源**：「黑/白名单 × 额度 × 可用时段」的取舍只在这里做一次，
+# 供 _quota_emit_rules 下发本机 iptables 稳态规则（mangle TAGQ）。
+# 输出 "<mode> <action> <why>"，全部是枚举：
+#   mode   black | white
+#   action allow | block_targets | block_all
+#   why    none | window | quota | white_all   （优先级 white_all > quota > window > none）
+# 语义与改动前的 _quota_emit_rules 逐条等价：
+#   · 勾了「不限额度」⇒ 只受可用时段约束，永不因额度封目标/全封；
+#   · 额度耗尽（含额度 0：0>=0 恒成立）⇒ black 封条目目标、white 整台设备全封；
+#   · 可用时段之外 ⇒ black 封目标、white 整台设备（旧实现即如此：PCAW 放行目标
+#     后 RETURN 回来仍会撞上 TAGQ 的时段外全封）。
+pc_policy_state() { # $1=module $2=idx $3=school|holiday
+	local _m _i _t _white _why _q _u
+	_m=$1; _i=$2; _t=$3
+	_white=0
+	[ "$(pc_uget "@$_m[$_i].mode")" = "white" ] && _white=1
+	_why=none
+	qwin_now_out "$_m" "$_i" "$_t" && _why=window
+	if [ "$(pc_entry_unlimited "$_m" "$_i" "$_t")" != "1" ]; then
+		set -- $(entry_effective "$_m" "$_i" "$_t")
+		_q=$1; _u=$2
+		if [ "$_u" -ge "$_q" ]; then
+			if [ "$_white" = 1 ]; then
+				echo "white block_all white_all"
+			else
+				echo "black block_targets quota"
+			fi
+			return 0
+		fi
+	fi
+	if [ "$_white" = 1 ]; then
+		echo "white allow $_why"
+	else
+		echo "black allow $_why"
+	fi
+}
+
 _quota_emit_rules() { # $1=daytype $2=局域网网段列表
-	local _key _m _i _a _b _ip _tt _lan _white _out _rsn
+	local _key _m _i _a _b _ip _tt _lan _mode _act _why _out
 	_tt=$1; _lan=$2
 	for _key in $(pc_active_keys); do
 		_m=${_key%%_*}; _i=${_key#*_}
 		block_skip_devless "$_m" "$_i" "$_lan" && continue
-		_white=0
-		[ "$(pc_uget "@$_m[$_i].mode")" = "white" ] && _white=1
-		if [ "$_white" = 1 ]; then
-			# 白名单（D16/ADR-019）：判定口径与黑名单完全一致（可用时段 + 额度），
-			# 只是「封什么」不同 —— 允许中只放行条目目标（其余全封），被全封则整台设备全封。
-			if [ "$(pc_entry_unlimited "$_m" "$_i" "$_tt")" != "1" ]; then
-				set -- $(entry_effective "$_m" "$_i" "$_tt")
-				if [ "$2" -ge "$1" ]; then
-					# 被全封：只发无目标条件的全封，连条目目标也不可达
-					block_entry_all "$_m" "$_i"
-					_sig_emit "$_key" white_all
-					continue
-				fi
+		# 判定只读 pc_policy_state；本函数只负责把判定翻成规则。
+		set -- $(pc_policy_state "$_m" "$_i" "$_tt")
+		_mode=$1; _act=$2; _why=$3
+		if [ "$_mode" = white ]; then
+			if [ "$_act" = block_all ]; then
+				# 被全封：只发无目标条件的全封，连条目目标也不可达
+				block_entry_all "$_m" "$_i"
+				_sig_emit "$_key" "$_why"
+				continue
 			fi
 			# 允许中：先建/填 PCAW 链，再发 TAGQ 的 PCAW 跳转，最后发时段外全封。
 			# 跳转必须晚于目标链建立：真 iptables 不认尚未 -N 的 -j 目标，而 ipt_do
@@ -949,9 +978,7 @@ _quota_emit_rules() { # $1=daytype $2=局域网网段列表
 			printf '%s\n' "$_out" | while read -r _a _b; do
 				[ -n "$_a" ] && block_entry_window_all "$_m" "$_i" "$_a" "$_b"
 			done
-			_rsn=none
-			qwin_now_out "$_m" "$_i" "$_tt" && _rsn=window
-			_sig_emit "$_key" "$_rsn"
+			_sig_emit "$_key" "$_why"
 			continue
 		fi
 		# ① 可用时段之外
@@ -959,21 +986,9 @@ _quota_emit_rules() { # $1=daytype $2=局域网网段列表
 		printf '%s\n' "$_out" | while read -r _a _b; do
 			[ -n "$_a" ] && block_entry_window "$_m" "$_i" "$_a" "$_b"
 		done
-		# ② 额度耗尽。额度 0 时 0>=0 恒成立 → 全禁，不需要专门分支；
-		#    勾了「不限额度」则只受 ① 约束。
-		# reason 优先级（D3/design §5.1）：white_all > quota > window > none。
-		_rsn=none
-		qwin_now_out "$_m" "$_i" "$_tt" && _rsn=window
-		if [ "$(pc_entry_unlimited "$_m" "$_i" "$_tt")" = "1" ]; then
-			_sig_emit "$_key" "$_rsn"
-			continue
-		fi
-		set -- $(entry_effective "$_m" "$_i" "$_tt")
-		if [ "$2" -ge "$1" ]; then
-			block_entry "$_m" "$_i"
-			_rsn=quota
-		fi
-		_sig_emit "$_key" "$_rsn"
+		# ② 额度耗尽（判定已在 pc_policy_state 里做过，这里只是照办）
+		[ "$_act" = block_targets ] && block_entry "$_m" "$_i"
+		_sig_emit "$_key" "$_why"
 	done
 	# 最后插入「放行到局域网网段」的规则（含路由器自身 IP），SSH/LuCI 才不会被
 	# 自己的封锁断掉。必须排在所有封锁规则之前，而 -I 是插到最前，故放在最后插入。
@@ -1294,18 +1309,8 @@ diag_delta() { # $1=当前字节 $2=基线文件
 	echo "$_d"
 }
 
-# t <entry_key> <target> <minutes>
-diag_bump_t() { # $1=key $2=target
-	local _f _now
-	_f=$(diag_file); _now=$(date +%H:%M:%S)
-	mkdir -p "$USAGE_DIR/diag"
-	[ -f "$_f" ] || : > "$_f"
-	awk -F'\t' -v OFS='\t' -v k="$1" -v tg="$2" -v now="$_now" '
-		$1 == "t" && $2 == k && $3 == tg { $4 = $4 + 1; hit = 1 }
-		{ print }
-		END { if (!hit) print "t", k, tg, 1 }' "$_f" > "$_f.new" && mv "$_f.new" "$_f"
-	return 0
-}
+# 诊断 bump/容量助手在独立库（init.d 受 PC_MAX_INITD=3600 上限）。
+[ -r "$PC_LIB_DIR/accounting.sh" ] && . "$PC_LIB_DIR/accounting.sh"
 
 # D31/A44：条目展示名（诊断区 live 与 c 行快照共用）：remarks → apps 首行名 → 空串；去 TAB/CR/LF。
 entry_disp_name() { # $1=entry_key（<模块>_<下标>）
@@ -1315,231 +1320,9 @@ entry_disp_name() { # $1=entry_key（<模块>_<下标>）
 	printf '%s' "$_n"
 }
 
-# c <entry_key> <mac> <ip> <hostname> <minutes> <first> <last> <name>；minutes+1、first 只写一次、
-# last 每次刷新（A24/W101）。$4–$8 位置/语义不变；$9=展示名快照（D31/A44，每次 bump 重写）。
-diag_bump_c() { # $1=key $2=mac $3=ip $4=hostname
-	local _f _now
-	_f=$(diag_file); _now=$(date +%H:%M:%S)
-	mkdir -p "$USAGE_DIR/diag"
-	[ -f "$_f" ] || : > "$_f"
-	# nm/hn 是字符串类传参，改走环境：awk -v 会解释反斜杠转义（a\tb→真 TAB、
-	# a\\b 丢反斜杠、\061→1），ENVIRON 原样透传（A47/review10 Low-1）。
-	# 字符集受控的 k/mc/ip/now 仍用 -v；$4–$8 位置与语义逐字节不变。
-	nm=$(entry_disp_name "$1") hn="$4" \
-		awk -F'\t' -v OFS='\t' -v k="$1" -v mc="$2" -v ip="$3" -v now="$_now" 'BEGIN{ nm = ENVIRON["nm"]; hn = ENVIRON["hn"] }
-		$1 == "c" && $2 == k && $3 == mc {
-			$6 = $6 + 1
-			if ($4 == "" || $4 == "-") $4 = ip
-			if ($5 == "" || $5 == "-") $5 = hn
-			if ($7 == "") $7 = now
-			$8 = now
-			$9 = nm
-			hit = 1
-		}
-		{ print }
-		END { if (!hit) print "c", k, mc, ip, hn, 1, now, now, nm }' "$_f" > "$_f.new" && mv "$_f.new" "$_f"
-	return 0
-}
-
-# n <entry_key> <名称行号> <minutes> [<目标>]（行号 0 = 未归类）—— 本设备额度按封锁名称的分类：
-# 仅在 sample_counters 已为该 key 记了 1 分钟额度（fired.<key>）时由 sample_diag_counters
-# （或无诊断链时的兜底）调用一次；同一额度分钟只归一个名称。第 5 列是该分钟的**赢家目标**
-# （pc-quota-attribution A1），可空 —— 空时行为与旧 4 列逐字节等价。
-diag_bump_n() { # $1=key $2=名称行号 $3=赢家目标（可空）
-	local _f _now
-	_f=$(diag_file); _now=$(date +%H:%M:%S)
-	mkdir -p "$USAGE_DIR/diag"
-	[ -f "$_f" ] || : > "$_f"
-	# $3=该额度分钟的赢家目标（第 5 列，可空）。空时**不写第 5 列** ⇒ 与旧 4 列行逐字节等价；
-	# `$5 == tg` 对旧 4 列行成立（$5 与 tg 都是 ""）⇒ 旧数据不分裂、不合并错。
-	awk -F'\t' -v OFS='\t' -v k="$1" -v nr="$2" -v tg="$3" '
-		$1 == "n" && $2 == k && $3 == nr && $5 == tg { $4 = $4 + 1; hit = 1 }
-		{ print }
-		END {
-			if (hit) exit
-			if (tg == "") print "n", k, nr, 1
-			else print "n", k, nr, 1, tg
-		}' "$_f" > "$_f.new" && mv "$_f.new" "$_f"
-	return 0
-}
-
-# 取值助手（A83-2）：$1=表内容（`k|v|…` 以 `|` 串联）$2=键 ⇒ 结果放全局 _MV（有意不加 local）。
-diag_map_get() { _MV=${1#*"|$2|"}; [ "$_MV" = "$1" ] && { _MV=0; return 0; }; _MV=${_MV%%|*}; }
+# c/n/v bump 与 map_get 同见 accounting.sh。
 
 # 每分钟采样：目标维（PCAD → PCDT）与客户端维（PCDT → PCDC）各按同一阈值判一次。
-sample_diag_counters() { # $1=阈值（字节）
-	# Part B（pc-dns-cpu）：热路径不再把 diag.map 拼进 _map_c/_map_t/_map_u 大串、也不再循环内
-	# diag_map_get 全串扫描；改为把 c|/t|/u| 写成 `_dc_/_dt_/_du_` 赋值文件后 `.` 载入，
-	# 循环内 eval 取变量 = $O(1)$。diag_map_get 函数体保留（W149）；awk 汇总格式不变（W148）。
-	# 键名来自 iptables 链名（产品侧为 [A-Za-z0-9_]；`.` 赋值不能含 `-`），值为 awk 数字。
-	# R1-M1：变量名带 PC_DIAG_GEN 世代前缀，同进程缩表重入时「未命中」不吃上一轮陈旧非零。
-	local _thr _key _m _i _n _v _bf _d _mac _tg _dump _tf _hosts _ip _hn _k _map _ln _b _r _NL _pak _dead _req _nr _rest _ex _exb _buf _d_unc _d_all _fired _win_nr _win_d _win_tg _dns_tg _dns_d _dns_st _a _vn
-	[ -n "$ipt" ] || return 0
-	# 没装诊断链（未启用 / 无未覆盖客户端）就不采样
-	$ipt -t mangle -n -L "$TAGD" >/dev/null 2>&1 || return 0
-	_thr=$1; mkdir -p "$STATE_DIR" "$USAGE_DIR/diag"
-	_dump="$STATE_DIR/diag.dump.$$"; _tf="$STATE_DIR/diag.tg.$$"; _map="$STATE_DIR/diag.map.$$"
-	PC_DIAG_GEN=$(( ${PC_DIAG_GEN:-0} + 1 ))
-	{ $ipt -t mangle -nvx -L 2>/dev/null; $ipt6 -t mangle -nvx -L 2>/dev/null; } > "$_dump"
-	# A83-1：单遍化的唯一一次 awk（默认 FS，容忍行首空格计数列）。c|<链>|<目标>|<和> 按 (链,目标)
-	# 累加；t|<目标>|<和> 按目标跨全部链累加（不得加 ^PC 过滤，否则非 PC* 链跳向 PCDC_* 时与旧算法分叉）。
-	# u|<PCDT 链>|<和>（round73）：PCDT_<key>_<n> 链内**只匹配 -m mac 规则**的字节和 = 未覆盖设备的流量。
-	# 必须按 mac 匹配过滤（R73-L1）：不过滤就把链内未来的任何非 mac 规则（-j RETURN、兜底、
-	# 调试规则）也当成「未覆盖流量」减掉 ⇒ 名称分钟静默偏小。两种列印形态都认：`-nvx -L` 把 mac
-	# 匹配印成末列 `MAC aa:bb:…`（真机实测，当前 dump 命令就是它）；`-S` 印 `--mac-source aa:bb:…`
-	# （当前是**死分支**，仅作兼容保留）。
-	# 注意：换 dump 命令不会「静默」失效 —— 改用 `-S` 时 c|/t|/u| 三张表会一起空，W259.1 当场打红。
-	# W259.6 另钉「PCDT_ 链规则数 == 未覆盖客户端数」这条不变式。
-	# 恒等式（名称分钟口径的唯一依据，与规则无关、不改规则文本）：
-	#     PCAD_<key> 中指向 PCDT_<key>_<n> 的跳转计数
-	#   == 本条目设备名单（clients）内设备的流量 + 未覆盖设备的流量（即本表 u|）
-	# 所以名称分钟取「跳转计数增量 − u| 增量」，**规则一条都不用改**（A8 逐字节不变）。
-	# v4/v6 同名 PCDT 链在此自然累加 —— 要的正是两族之和（与 c|/t| 同口径）。
-	awk '
-		/^Chain / { ch = $2; next }
-		$1 ~ /^[0-9]+$/ { s[ch "|" $3] += $2; t[$3] += $2; if (ch ~ /^PCDT_/ && ($0 ~ /--mac-source/ || $0 ~ / MAC /)) u[ch] += $2 }
-		END { for (k in s) print "c|" k "|" s[k]; for (k in t) print "t|" k "|" t[k]; for (k in u) print "u|" k "|" u[k] }' "$_dump" > "$_map"
-	# Part B：一次 read 写成可 `.` 的赋值文件（整段 while 单次重定向，避免逐行 open）。
-	# 零大串拼接、零循环内 ${1#*…} 扫描；`.` / eval 为 ash 内建，不增稳态 fork。
-	while IFS= read -r _ln; do
-		case "$_ln" in
-		c\|*)
-			_rest=${_ln#c|}; _a=${_rest%%|*}; _rest=${_rest#*|}
-			_tg=${_rest%%|*}; _v=${_rest#*|}
-			printf '_dc_%s_%s_%s=%s\n' "$PC_DIAG_GEN" "$_a" "$_tg" "$_v"
-			;;
-		t\|*)
-			_rest=${_ln#t|}; _a=${_rest%%|*}; _v=${_rest#*|}
-			printf '_dt_%s_%s=%s\n' "$PC_DIAG_GEN" "$_a" "$_v"
-			;;
-		u\|*)
-			_rest=${_ln#u|}; _a=${_rest%%|*}; _v=${_rest#*|}
-			printf '_du_%s_%s=%s\n' "$PC_DIAG_GEN" "$_a" "$_v"
-			;;
-		esac
-	done < "$_map" > "$_map.vars"
-	# 空 map 时仍允许 `.`（空文件）
-	. "$_map.vars"
-	_NL='
-'
-	# 名称分钟（用户原需求）：挂在「已记录设备」下、按你指定的封锁名称分类的**额度分钟**。
-	# 只在本 tick 该条目额度已经 +1 时落账（$STATE_DIR/fired.<key>，由 sample_counters 写下），
-	# 同一 tick 只归到流量最大的一个名称（或未归类 0）—— 与额度同一概念，加总不超过额度。
-	# 未覆盖设备的流量仍只走 t/c 诊断；没有 fired 就不记名称分钟。
-	_hosts="$_NL$(hosts_tsv 2>/dev/null)"
-	for _key in $(pc_active_keys); do _m=${_key%%_*}; _i=${_key#*_}
-		[ "$_m" = "weburl" ] || continue; $ipt -t mangle -n -L "PCAD_$_key" >/dev/null 2>&1 || continue
-		_fired=0; [ -f "$STATE_DIR/fired.$_key" ] && _fired=1
-		_win_nr=0; _win_d=0; _win_tg=; _dns_tg=; _dns_d=0
-		_n=0; diag_targets "$_m" "$_i" > "$_tf"
-		# D1-v2：.map 每 key 只读一次（不进 per-target 循环），拼成 `|target<TAB>nr|…` 供查。
-		# 缺 .map（老 shell / 没跑过 refresh_ips）⇒ 空串 ⇒ 所有目标归 nr=0（未归类，D7 回退）。
-		_req="|"
-		# R70-L1（round71）：.map 是本地文件、可能由旧版本 shell 写出，第一列带 `|` 的行
-		# 会污染 `_req` 分隔（`|q|x.com\t1` 使查询 `x.com` 命中 `|x.com\t1|`）⇒ 读入时丢掉。
-		[ -f "$IPDIR/weburl_$_i.map" ] && while IFS= read -r _ln; do
-			case "${_ln%%"$TAB"*}" in *"|"*) continue ;; esac
-			_req="$_req$_ln|"
-		done < "$IPDIR/weburl_$_i.map"
-		while read -r _tg; do [ -n "$_tg" ] || continue
-			_n=$((_n + 1))
-			# R70-L1（round71）：纵深防御 —— 目标串若含 `|` 或 TAB，拼进 _req 会伪造表项，
-			# 直接不记账。放在 _n 自增之后：链序号必须与 _diag_emit_rules 的枚举顺序对齐。
-			case "$_tg" in *"|"*|*"$TAB"*) continue ;; esac
-			# 目标侧查 `c|` 表（键带链名，A83-1b）；变量表 $O(1)$，未命中按 0。
-			_vn="_dc_${PC_DIAG_GEN}_PCAD_${_key}_PCDT_${_key}_$_n"
-			eval "_v=\${$_vn-}"; case "$_v" in ''|*[!0-9]*) _v=0 ;; esac
-			_bf="$STATE_DIR/dbase.${_key}.t$_n"
-			# A83-3：基线纯 shell（取代 $(diag_delta …)）；缺失/非法按 0；回零按 _v 计；无论是否命中都写回。
-			_b=0; [ -f "$_bf" ] && IFS= read -r _b < "$_bf" 2>/dev/null; case "$_b" in ''|*[!0-9]*) _b=0 ;; esac
-			if [ "$_v" -ge "$_b" ]; then _d=$((_v - _b)); else _d=$_v; fi; printf '%s\n' "$_v" > "$_bf"
-			# R73-M3：留一份**扣减前**的原始增量（整条目命中该目标）。`t` 行（诊断面板「命中过的
-			# 目标」）必须继续按它记，否则 t 行语义会变成「仅覆盖设备命中」——未覆盖设备独占流量时
-			# 该列印 `-` 而同行「今日分钟」有值，与面板脚注自相矛盾。名称分钟（n 行）才用扣减后的 _d。
-			_d_all=$_d
-			# round73（口径变更）：名称分钟**只算本条目设备名单内的设备**。
-			# 上面 _d_all 是「全部设备」的增量，这里减掉未覆盖设备的增量（u| 表：PCDT_ 链内
-			# -m mac 规则的字节和）。未覆盖设备的命中只留在「N 台未覆盖设备命中」
-			# 提醒（d 行）里，不再串进名称分钟。
-			# 条目设备名单为空、或名单已覆盖全部在线设备 ⇒ diag_clients 返空 ⇒ 该条目不装
-			# 诊断链（PCAD_/PCDT_ 一条都没有）⇒ 本循环不会跑到；即名称分钟只在该条目存在
-			# 「未覆盖设备」时才产生，空名单条目名称分钟恒 0（页面显示「-」）。
-			_vn="_du_${PC_DIAG_GEN}_PCDT_${_key}_$_n"
-			eval "_ex=\${$_vn-}"; case "$_ex" in ''|*[!0-9]*) _ex=0 ;; esac
-			_buf="$STATE_DIR/dbase.${_key}.u$_n"
-			if [ -f "$_buf" ]; then
-				_exb=0; IFS= read -r _exb < "$_buf" 2>/dev/null
-				case "$_exb" in ''|*[!0-9]*) _exb=0 ;; esac
-				# 计数器回绕/重建（_ex < 基线）时按 _ex 全量计，不臆造负数。
-				if [ "$_ex" -ge "$_exb" ]; then _d_unc=$((_ex - _exb)); else _d_unc=$_ex; fi
-			else
-				# 升级后第一次：只建基线、本 tick 不扣 —— 宁可贵一分钟，也不倒扣出负数。
-				_d_unc=0
-			fi
-			printf '%s\n' "$_ex" > "$_buf"
-			_d=$((_d - _d_unc)); [ "$_d" -lt 0 ] && _d=0
-			# 顺序固定（R73-M3）：t 行先按**扣减前**的 _d_all 判（整条目命中该目标就记），
-			# 名称归属只在额度已 fired 时用扣减后的 _d 挑赢家。
-			[ "$_d_all" -gt 0 ] && [ "$_d_all" -ge "$_thr" ] && diag_bump_t "$_key" "$_tg"
-			if [ "$_fired" = 1 ] && [ "$_d" -gt 0 ] && [ "$_d" -ge "$_thr" ]; then
-				_nr=0; _rest=${_req#*"|$_tg$TAB"}; [ "$_rest" = "$_req" ] || _nr=${_rest%%"|"*}
-				case "$_nr" in ''|*[!0-9]*) _nr=0 ;; esac
-				[ "$_d" -gt "$_win_d" ] && { _win_d=$_d; _win_nr=$_nr; _win_tg=$_tg; }
-				# DNS 归属只认 IP/CIDR 目标（明文串不是应答 IP）；过阈 IP 里流量最大者供 dns_unique_nr。
-				case "$_tg" in
-				[0-9]*.[0-9]*.[0-9]*.[0-9]*/*|[0-9]*.[0-9]*.[0-9]*.[0-9]*|*:*/*|*:*)
-					[ "$_d" -gt "$_dns_d" ] && { _dns_d=$_d; _dns_tg=$_tg; }
-					;;
-				esac
-			fi
-		done < "$_tf"
-		# 额度本 tick 已记 1 分钟 ⇒ 归到赢家名称。ADR-1（已修订）：DNS 唯一归属优先；
-		# **冲突回退结构性映射（.map 赢家）**，不再强制 nr=0；无 DNS 证据同样回退 .map 赢家。
-		# 只有 .map 也没有归属（赢家 nr=0）时才计未归类。
-		if [ "$_fired" = 1 ]; then
-			_dns_st=
-			[ -n "$_dns_tg" ] && _dns_st=$(dns_attr_nr "$_key" "$_dns_tg")
-			case "$_dns_st" in
-			unique:*) _win_nr=${_dns_st#unique:}; _win_tg=$_dns_tg ;;
-			*) ;;   # conflict / none / 空 ⇒ 保留 .map 赢家（_win_nr/_win_tg）
-			esac
-			diag_bump_n "$_key" "$_win_nr" "$_win_tg"
-			rm -f "$STATE_DIR/fired.$_key"
-		fi
-		_n=0; for _mac in $(diag_clients "$_m" "$_i"); do _n=$((_n + 1))
-			_vn="_dt_${PC_DIAG_GEN}_PCDC_${_key}_$_n"
-			eval "_v=\${$_vn-}"; case "$_v" in ''|*[!0-9]*) _v=0 ;; esac
-			_bf="$STATE_DIR/dbase.${_key}.c$_n"
-			_b=0; [ -f "$_bf" ] && IFS= read -r _b < "$_bf" 2>/dev/null; case "$_b" in ''|*[!0-9]*) _b=0 ;; esac
-			if [ "$_v" -ge "$_b" ]; then _d=$((_v - _b)); else _d=$_v; fi; printf '%s\n' "$_v" > "$_bf"
-			[ "$_d" -gt 0 ] && [ "$_d" -ge "$_thr" ] || continue
-			# A83-4：客户端 _ip/_hn 由同一份 _hosts 纯 shell 查（取代每客户端 2 次 printf|awk）。
-			_r=${_hosts#*"$_NL""host $_mac "}; [ "$_r" = "$_hosts" ] && _r=""; _r=${_r%%"$_NL"*}; _ip=${_r%% *}; _hn=${_r#* }; _hn=${_hn%% *}
-			diag_bump_c "$_key" "$_mac" "$_ip" "$_hn"
-		done
-	done
-	# Part B：清理 dump / 目标表 / map / 变量赋值文件
-	rm -f "$_dump" "$_tf" "$_map" "$_map.vars"
-	# 条目被删/禁用后清掉它的诊断基线（与 base.* 同思路）
-	# A110（design §11.25.2 / F-1）：`pc_active_keys` 提到循环外 —— 原先每个 dbase.* 各起
-	# 1 个 `pc_active_keys` 子 shell + 1 个 `grep -qx` ⇒ N 个文件 = 2N fork。真机 49 个文件
-	# 实测 ~3160ms（test-report §15）；提出去 + 纯 shell 整行匹配后 ≈ 240ms，且整循环只
-	# 剩 1 次 fork（pc_active_keys 本身）≤ 2。用 $_NL 包边做整行匹配（非子串），避免
-	# `weburl_1` 误命中 `weburl_10`。
-	_pak="$_NL$(pc_active_keys)$_NL"
-	_dead=
-	for _bf in "$STATE_DIR"/dbase.*; do
-		[ -e "$_bf" ] || continue
-		_k=${_bf##*/dbase.}
-		_k=${_k%%.*}
-		case "$_pak" in *"$_NL$_k$_NL"*) ;; *) _dead="$_dead ${_bf##*/}" ;; esac
-	done
-	# 一次性删（子 shell 里 cd 到 $STATE_DIR 用相对名）：`rm` 逐文件也是 fork，不清账的话
-	# 「整循环 ≤2 fork」就不成立 —— 100 个残留会变成 100 次 rm（实测 90 个差值 ≈154ms）。
-	# dbase.<键> 的名字由 pc_active_keys 的 `模块_下标` 构成，不含空格，故可直接展开。
-	[ -n "$_dead" ] && ( cd "$STATE_DIR" && rm -f $_dead )
-	return 0
-}
 
 # 额度计数链名（供 sample 读取）
 active_acct_keys() { pc_active_keys; }
@@ -1548,13 +1331,14 @@ active_acct_keys() { pc_active_keys; }
 # 用量采样：每分钟对比计数增量，超阈值记 1 分钟
 # ============================================================================
 sample_counters() {
-	local _min_kb _thr _dump _key _v _bf _b _d _k _nr _n
+	local _min_kb _thr _dump _key _v _bf _b _d _k _nr _n _fail _fc
+	PC_DIAG_PENDING_FAIL=0
 	mkdir -p "$STATE_DIR"
 	_min_kb=$(pc_uget "@basic[0].usage_min_kb")
 	case "$_min_kb" in ''|*[!0-9]*) _min_kb=8 ;; esac
 	_thr=$((_min_kb * 1024))
-	# 上一 tick 残留的 fired 不得影响本 tick（诊断链未装时也会在下面兜底清掉）
-	rm -f "$STATE_DIR"/fired.*
+	# fired 只有两种消费路径：sample_diag 成功落盘，或下面「诊断链未装」的兜底写 n 成功。
+	# 失败时必须保留（连同 pending）等下一 tick 补证，故此处不再无条件删除。
 	_dump="$STATE_DIR/acct.sample.$$"; dump_acct "$_dump"
 	for _key in $(active_acct_keys); do
 		_v=$(acct_bytes "$_key" "$_dump")
@@ -1569,11 +1353,18 @@ sample_counters() {
 		fi
 		# 必须有实际流量（_d>0）且达到阈值才记，否则阈值 0 时零流量也会记一分钟
 		# fired.<key>：告诉 sample_diag_counters「这一分钟额度已入账，请归到某个封锁名称」
+		_fail=0
 		if [ "$_d" -gt 0 ] && [ "$_d" -ge "$_thr" ]; then
-			pc_usage_add "$_key" 1
-			: > "$STATE_DIR/fired.$_key"
+			if pc_usage_add "$_key" 1; then
+				# N14：fired 记「待补额度分钟数」，不是 boolean；失败期间可累积多个。
+				fired_add "$_key" || printf '%s fired-write-fail %s\n' "$(date +%s)" "$_key" >> "$STATE_DIR/incomplete"
+			else
+				_fail=1
+			fi
 		fi
-		echo "$_v" > "$_bf"
+		# M19：只有记账/账本写入成功后才推进基线；失败保留旧基线重试。
+		if [ "$_fail" = 0 ]; then printf '%s\n' "$_v" > "$_bf"
+		else printf '%s usage-write-fail %s\n' "$(date +%s)" "$_key" >> "$STATE_DIR/incomplete"; fi
 	done
 	rm -f "$_dump"
 	for _bf in "$STATE_DIR"/base.*; do
@@ -1585,6 +1376,9 @@ sample_counters() {
 	sample_diag_counters "$_thr"
 	# 诊断链未装（无未覆盖客户端）时 sample_diag 早退，fired 还在：仍按额度落名称分类。
 	# 只有 1 个封锁名称 ⇒ 归该行；多个 ⇒ 归「未归类」（没有 per-name 计数器可细分）。
+	# sample_diag 本 tick 失败（pending 未落盘/基线写失败）⇒ 不兜底：n 已/将由 pending 补写，
+	# 这里再写一次会双计；fired 保留给下一 tick 的 diag_pend_recover。
+	[ "${PC_DIAG_PENDING_FAIL:-0}" = 1 ] && return 0
 	for _bf in "$STATE_DIR"/fired.*; do
 		[ -e "$_bf" ] || continue
 		_key=${_bf##*/fired.}
@@ -1595,9 +1389,15 @@ sample_counters() {
 			[ "$_n" = 1 ] && _nr=1
 			;;
 		esac
-		# 兜底路径无 per-target 信息 ⇒ 第 3 参明确传空（行仍 4 列，与旧行为逐字节等价）。
-		diag_bump_n "$_key" "$_nr" ""
-		rm -f "$_bf"
+		# 兜底路径无 per-target 信息 ⇒ 第 3 参为空；fired 里可能积了多个失败分钟，
+		# 一次批写补齐，成功才清计数（失败保留完整计数，不重复/不吞并）。
+		# N14-tail：先收尾上次失败留下的 pending（补写 + 消费），再读剩余额度；否则下面
+		# 覆盖 pending 会把已落盘的 n 重放成重复行。收尾失败则保留 fired 等下次重试。
+		diag_pend_recover "$_key" >/dev/null 2>&1 || { printf '%s diag-write-fail %s\n' "$(date +%s)" "$_key" >> "$STATE_DIR/incomplete"; continue; }
+		_fc=$(fired_count "$_key")
+		if [ "$_fc" -le 0 ]; then rm -f "$_bf"
+		elif diag_bump_n_minutes "$_key" "$_nr" "$_fc"; then rm -f "$_bf"
+		else printf '%s diag-write-fail %s\n' "$(date +%s)" "$_key" >> "$STATE_DIR/incomplete"; fi
 	done
 }
 
@@ -2856,6 +2656,14 @@ _dns_ppid() {   # $1=pid：Linux 走 /proc（零 fork），macOS 退回 ps
 	_s=$(ps -o ppid= -p "$1" 2>/dev/null); printf '%s' "${_s# }"
 }
 
+# $1=ps 快照 ⇒ 本 STATE_DIR 活着的 worker pid（W312.1 收养兜底；再经 _dns_is_ours 校验）。
+_dns_worker_in_ps() {
+	local _w
+	_w=$(printf '%s\n' "$1" | awk -v pat="$STATE_DIR/dns.worker " 'index($0, pat) { print $1; exit }')
+	[ -n "$_w" ] && _dns_is_ours "$_w" "/dns.worker " "$1" && printf '%s' "$_w"
+	return 0
+}
+
 # 显式子命令：起 / 停 / 自愈。tcpdump 不存在 ⇒ 整条 L2 静默关掉（A19），L1/L3 照常。
 dns_watch() {
 	local _pidf _stage _aw _lib
@@ -2920,7 +2728,7 @@ dns_watch_off() {   # 关闭态跃迁清扫：只在「启用→关闭」那一�
 
 # tick 自愈：活着什么都不做，死了**最多拉起一次**。稳态 = 一次 [ -f ] + 一次 kill -0。
 dns_watch_ensure() {
-	local _pidf _pids _p _c _psl _r
+	local _pidf _pids _p _c _psl _r _w
 	pc_dnsrev_on || { dns_watch_off; return 0; }
 	# F4：worker 起不来（缺 init.d / source 后没有 rev_dns_merge）只记一行，此后不再反复拉起。
 	if [ -f "$STATE_DIR/dns.nolib" ] || [ -f "$STATE_DIR/dns.nolib.logged" ]; then
@@ -2959,13 +2767,20 @@ dns_watch_ensure() {
 		for _c in $(cat "$_pids" 2>/dev/null); do
 			_dns_is_ours "$_c" "/dns.awk" "$_psl" || _dns_is_ours "$_c" "udp port 53" "$_psl" || continue
 			_p=$(_dns_ppid "$_c")
-			if [ -n "$_p" ] && _dns_is_ours "$_p" "/dns.worker " "$_psl"; then
+			[ -n "$_p" ] && _dns_is_ours "$_p" "/dns.worker " "$_psl" || _p=$(_dns_worker_in_ps "$_psl")
+			if [ -n "$_p" ]; then
 				printf '%s\n' "$_p" > "$_pidf" 2>/dev/null
 				return 0
 			fi
 			kill "$_c" 2>/dev/null
 		done
 		rm -f "$_pids" 2>/dev/null
+	fi
+	# 兜底（W312.1）：pidfile/登记表都没了但 worker 还活着 ⇒ 认领并写回，绝不拉第二个。
+	_w=$(_dns_worker_in_ps "$(_dns_ps)")
+	if [ -n "$_w" ]; then
+		printf '%s\n' "$_w" > "$_pidf" 2>/dev/null
+		return 0
 	fi
 	dns_watch >/dev/null 2>&1
 	return 0
@@ -2992,7 +2807,7 @@ rev_ptr_sweep() {
 stats_tsv() { pc_uci_snap_begin; stats_tsv_inner "$@"; pc_uci_snap_drop; }
 
 stats_tsv_inner() {
-	local _brief _tt _min_kb _keep _m _i _key _name _mac _q _u _pool _live _f _t _n _dump _unl _dd _hs _dtf _df _di _dname _donl _k _snap _amf _akey _aapps _ah _atgt _anr
+	local _brief _tt _min_kb _keep _m _i _key _name _mac _q _u _pool _live _f _t _n _dump _unl _dd _hs _dtf _df _di _dname _donl _k _snap _amf _akey _aapps _ah _atgt _anr _il _its _irest
 	_brief="${1:-}"
 	_tt=$(pc_today_type)
 	_min_kb=$(pc_uget "@basic[0].usage_min_kb")
@@ -3116,11 +2931,33 @@ stats_tsv_inner() {
 		# $USAGE_DIR 里还有 diag/、ptrmap、dnsmap、dnsmap.new.* 等 —— 绝不能进 hist：
 		# 真机曾把 dnsmap 当「一天」扫进 histkey，TSV 胀到近万行，统计页口径被噪音淹没。
 		# 与 gone 收集器同一 glob（find -name '????????'），按名排序后取最近 30 个。
+		# N11 / §6.5：历史只有明确身份映射才挂到规则/设备。
+		#   - 现行稳定键（<module>_<idx>，如 weburl_0）直接进 histkey；
+		#   - 旧索引/别名键仅当 $USAGE_DIR/identity.map 有 `<旧键>TAB<现行键>` 明确映射时才挂接；
+		#   - 其余（裸数字旧索引、畸形键等）进独立的 `unallocated` 行，绝不按现设备同名猜测。
+		# hist 仍是当天全部行合计；unallocated 是独立来源（老 fixture 仅有 hist−Σhistkey 仍兼容）。
 		for _f in $(find "$USAGE_DIR" -maxdepth 1 -type f -name '????????' 2>/dev/null | sort | tail -30); do
 			_f=${_f##*/}
 			_t=$(awk '{s+=$2} END{printf "%d", s+0}' "$USAGE_DIR/$_f" 2>/dev/null)
 			printf 'hist\t%s\t%s\n' "$_f" "$_t"
-			awk -v d="$_f" '{s[$1]+=$2} END{for(k in s) printf "histkey\t%s\t%s\t%d\n", d, k, s[k]}' "$USAGE_DIR/$_f" 2>/dev/null
+			awk -v d="$_f" -v mapf="$USAGE_DIR/identity.map" '
+				BEGIN {
+					while ((getline ln < mapf) > 0) {
+						no = split(ln, a, "\t")
+						if (no >= 2 && a[1] != "" && a[2] ~ /^[a-z][a-z0-9]*_[0-9]+$/) map[a[1]] = a[2]
+					}
+					close(mapf)
+				}
+				NF >= 2 {
+					k = $1; v = $2 + 0
+					if (k in map) s[map[k]] += v
+					else if (k ~ /^[a-z][a-z0-9]*_[0-9]+$/) s[k] += v
+					else u += v
+				}
+				END {
+					for (k in s) printf "histkey\t%s\t%s\t%d\n", d, k, s[k]
+					if (u > 0) printf "unallocated\t%s\t%d\n", d, u
+				}' "$USAGE_DIR/$_f" 2>/dev/null
 		done
 		# 重置记录：reset <YYYYMMDD> <HH:MM:SS> <key> <重置前已用分钟>
 		# 取最近 2000 条事件（与写日志侧 reset_quota 的 tail -n 2000 保留上限对齐，见 RESET_LOG 注释），
@@ -3128,12 +2965,22 @@ stats_tsv_inner() {
 		if [ -f "$RESET_LOG" ]; then
 			tail -n 2000 "$RESET_LOG" 2>/dev/null | awk -F'\t' 'NF >= 4 {gsub(/-/,"",$1); printf "reset\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4}'
 		fi
+		# N13：诊断/证据容量溢出/写失败标记必须对 UI/health 可见（只读状态文件，不修改）。
+		if [ -f "$STATE_DIR/incomplete" ]; then
+			while IFS= read -r _il; do
+				[ -n "$_il" ] || continue
+				_its=${_il%% *}; _irest=${_il#* }
+				[ "$_irest" = "$_il" ] && _irest=incomplete
+				printf 'incomplete\t%s\t%s\n' "$_its" "$_irest"
+			done < "$STATE_DIR/incomplete"
+		fi
 		# 诊断明细（第 8 轮 R13/D19）：
 		#   diag       <entry_key> <name> <mac> <ip> <hostname> <online> <today_minutes> <first> <last>
 		#   diagtgt    <entry_key> <target> <today_minutes>
 		#   diagntoday <entry_key> <名称行号> <today_minutes> [<目标>]（D1-v2：按名称按 tick 记一次，行号 0=未归类；
 		#              第 5 列是 pc-quota-attribution A1 的赢家目标，可能为空 ⇒ 行尾多一个 TAB，解析侧必须容忍）
 		#   diagday    <YYYYMMDD> <entry_key> <mac> <minutes>
+		#   diagv      <entry_key> <名称行号> <today_minutes> <目标>（同 tick 实际命中证据，见 diag_bump_v）
 		#   diagdaytgt <YYYYMMDD> <entry_key> <target> <minutes>（名称维度的历史日分钟，P-C/§ 4）
 		#   diagdayname <YYYYMMDD> <entry_key> <名称行号> <minutes> [<目标>]（D9，同上口径）
 		# 30 天窗口由 Lua 侧按日期过滤/补零（shell 不做日期算术，与 hist 同惯例）。
@@ -3157,6 +3004,8 @@ stats_tsv_inner() {
 				done < "$_dtf"
 				awk -F'\t' '$1 == "t" { printf "diagtgt\t%s\t%s\t%s\n", $2, $3, $4 }' "$_dtf"
 				awk -F'\t' '$1 == "n" { printf "diagntoday\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5 }' "$_dtf"
+				# v 行：本 tick 实际命中目标证据（第 5 列必有目标；4 列行一律跳过）。
+				awk -F'\t' '$1 == "v" && NF >= 5 && $5 != "" { printf "diagv\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5 }' "$_dtf"
 			fi
 			for _df in $(ls -1 "$_dd" 2>/dev/null | tail -30); do
 				[ -f "$_dd/$_df" ] || continue
@@ -3464,7 +3313,7 @@ start() {
 	build_all
 	cron_sync 1
 	# opkg/LuCI 的 restart = stop（dns_watch_stop）+ start。若这里不拉回采集器，
-	# 被动 DNS 要等到下一分钟 tick 的 dns_watch_ensure 才活 —— 升级后「没起来」的假缺口。
+	# 被动 DNS 要等到下一分钟 tick 才会重新拉起 —— 升级后「没起来」的假缺口。
 	dns_watch_ensure
 	prune_usage
 	clean_log

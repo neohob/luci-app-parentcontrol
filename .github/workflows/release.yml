@@ -78,6 +78,20 @@ jobs:
             rm -f "$2.tar"
           }
 
+          # ---- 脚本可执行位：单一清单（与 test/build_ipk.sh 的 EXEC_MEMBERS 同语义） ----
+          # 与仓库里的 git 模式一致：只有 etc/init.d/parentcontrol 可执行，其余一律 644。
+          EXEC_MEMBERS='etc/init.d/parentcontrol'
+          check_members() {   # <data.tar.gz> <标签>：包内可执行成员集合必须**恰好**等于清单
+            _got=$(tar -tzvf "$1" | awk '$1 ~ /^-.{2}x/ {print $NF}' | sed 's|^\./||' | LC_ALL=C sort)
+            if [ "$_got" != "$EXEC_MEMBERS" ]; then
+              echo "::error::$2 包内可执行成员与清单不一致（少的 = 装上去静默不跑，多的 = 不该可执行）" >&2
+              printf '%s\n' "$_got" | sed 's/^/    got : /' >&2
+              printf '%s\n' "$EXEC_MEMBERS" | sed 's/^/    want: /' >&2
+              exit 1
+            fi
+            echo "  成员断言通过（$2）：可执行 $(printf '%s\n' "$EXEC_MEMBERS" | wc -l | tr -d ' ') 个，其余 644"
+          }
+
           # ---- 暂存：root/ 铺到 /，luasrc/ 铺到 /usr/lib/lua/luci/，htdocs/ 铺到 /www/ ----
           mkdir -p "$STAGE/data/usr/lib/lua/luci"
           cp -a root/.   "$STAGE/data/"
@@ -135,6 +149,11 @@ jobs:
               ./debian-binary ./data.tar.gz ./control.tar.gz )
           gzip -n -9 -c "$STAGE/ipk.tar" > "$IPK"
           rm -f "$STAGE/ipk.tar"
+          # 成员断言①：从**产出的 ipk** 里解出 data.tar.gz 再验（只看 staging 不够 ——
+          # 组包路径本身可能改模式；这正是上一轮"CI 三个脚本 644"漏掉的那一段）
+          tar -xzOf "$IPK" ./data.tar.gz > "$STAGE/verify-data.tar.gz"
+          check_members "$STAGE/verify-data.tar.gz" 'ipk data.tar.gz'
+          rm -f "$STAGE/verify-data.tar.gz"
 
           # ---- 2) .run（自解压安装器：header 脚本 + gzip 载荷接在文件尾） ----
           R="$STAGE/run"
@@ -209,11 +228,13 @@ jobs:
               return 0
             fi
 
-            # 首装脚本：与 opkg 的 uci-defaults 行为一致（执行后删除）
-            if [ -f "/etc/uci-defaults/\$APP" ]; then
-              ( cd / && sh "/etc/uci-defaults/\$APP" ) || true
-              rm -f "/etc/uci-defaults/\$APP"
-            fi
+            # 首装/升级脚本：与 opkg 的 uci-defaults 语义一致（按文件名顺序执行后删除），
+            # 扫全部本包 uci-defaults，装完立即迁移、无需重启。
+            for _ud in /etc/uci-defaults/*parentcontrol*; do
+              [ -f "\$_ud" ] || continue
+              ( cd / && sh "\$_ud" ) || true
+              rm -f "\$_ud"
+            done
 
             # F1 + A29/D21：升级用户的旧配置可能没有 ai 段（TypedSection 对 0 段不渲染字段、
             # 也不给「添加」按钮）—— 无则补建**命名节** \`ai\`，让 AI 设置可达且段身份唯一。
@@ -274,6 +295,15 @@ jobs:
           cat "$R/head" "$STAGE/payload.tar.gz" > "$RUN"
           chmod 755 "$RUN"
           rm -f "$STAGE/payload.tar.gz"
+          # 成员断言②：.run 的自解压载荷也验一遍 —— 两条产物不能一个绿一个红
+          _line=$(awk '/^__PAYLOAD_BELOW__$/ {print NR + 1; exit}' "$RUN")
+          mkdir -p "$STAGE/runverify"
+          tail -n +"$_line" "$RUN" | tar -xzf - -C "$STAGE/runverify"
+          tar -cf "$STAGE/runverify.tar" -C "$STAGE/runverify/data" .
+          gzip -n -9 -c "$STAGE/runverify.tar" > "$STAGE/verify-run.tar.gz"
+          rm -f "$STAGE/runverify.tar"
+          check_members "$STAGE/verify-run.tar.gz" '.run 载荷'
+          rm -rf "$STAGE/runverify" "$STAGE/verify-run.tar.gz"
 
           # ---- 3) 校验和 ----
           ( cd "$OUT" && sha256sum *.ipk *.run > SHA256SUMS )
